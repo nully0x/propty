@@ -1,0 +1,13 @@
+[package]
+name = "propty-identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+propty-core.workspace = true
+
+axum.workspace = true
+
+[lints]
+workspace = true

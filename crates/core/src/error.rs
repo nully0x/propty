@@ -11,6 +11,8 @@ pub enum AppError {
     BadRequest(String),
     #[error("authentication required")]
     Unauthorized,
+    #[error("invalid email or password")]
+    InvalidCredentials,
     #[error("forbidden")]
     Forbidden,
     #[error("{0} not found")]
@@ -44,6 +46,11 @@ impl AppError {
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
                 "authentication required".into(),
+            ),
+            AppError::InvalidCredentials => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "invalid email or password".into(),
             ),
             AppError::Forbidden => (StatusCode::FORBIDDEN, "forbidden", "forbidden".into()),
             AppError::NotFound(what) => (
@@ -99,6 +106,18 @@ impl IntoResponse for AppError {
     }
 }
 
+impl From<axum::extract::rejection::JsonRejection> for AppError {
+    fn from(rejection: axum::extract::rejection::JsonRejection) -> Self {
+        AppError::BadRequest(rejection.body_text())
+    }
+}
+
+impl From<axum::extract::rejection::PathRejection> for AppError {
+    fn from(_: axum::extract::rejection::PathRejection) -> Self {
+        AppError::NotFound("route".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +157,11 @@ mod tests {
                 AppError::Unauthorized,
                 StatusCode::UNAUTHORIZED,
                 r#"{"error":{"code":"unauthorized","message":"authentication required"}}"#,
+            ),
+            (
+                AppError::InvalidCredentials,
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"code":"unauthorized","message":"invalid email or password"}}"#,
             ),
             (
                 AppError::Forbidden,

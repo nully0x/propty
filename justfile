@@ -53,9 +53,9 @@ dev *args:
 build: ui-build
     cargo build --release -p propty-server
 
-# database tests run only with TEST_DATABASE_URL
+# database tests run only with TEST_DATABASE_URL; every target runs even if one fails
 test:
-    cargo test --workspace
+    cargo test --workspace --no-fail-fast
 
 fmt:
     cargo fmt --all

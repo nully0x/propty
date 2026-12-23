@@ -113,23 +113,61 @@ from disk at request time, so a UI rebuild needs no Rust rebuild.
 
 ```bash
 just verify        # fmt, clippy, cargo test, svelte-check, vitest
-just e2e           # routing checks against a running server on :4000
+just e2e           # routing checks and an identity flow, against a running server on :4000
 ```
 
-The database tests run only when `TEST_DATABASE_URL` is set. They create and
-drop one probe table in that database.
+The identity tests need a Postgres server. `just test` passes `DATABASE_URL`
+from `.env` to them, and each test gets a fresh database on that server,
+which it drops afterwards. Without `DATABASE_URL` these tests fail; they do
+not skip. The two `propty-core` tests still read `TEST_DATABASE_URL`.
+
+`just e2e` registers users named `e2e-<timestamp>@example.com` in the
+database of the server it tests.
 
 ## Layout
 
 ```
-crates/core/       AppState, DbPool, AppError, migrations
-crates/identity/   Slice 01: auth, workspaces, RBAC, invites
+crates/core/       AppState, DbPool, AppError, extractors, migrations
+crates/identity/   auth, workspaces, memberships, invitations
 crates/server/     the binary: config, router, embedded UI
 crates/projects,ledger,assets,leasing/   reserved for later slices
 migrations/        SQLx migrations
 ui/                Svelte 5 + Vite; ui/dist is embedded
 docs/checkpoints/  what has been built at each step
 ```
+
+## Identity API
+
+Every route lives under `/api/v1/identity` and answers JSON.
+
+| Method | Path | Access | Result |
+| --- | --- | --- | --- |
+| POST | `auth/register` | open | 201, a session; 409 when the email is in use |
+| POST | `auth/login` | open | 200, a session; 401 on a wrong email or password |
+| GET | `auth/me` | session | the user |
+| POST | `auth/logout` | session | 204, revokes this session |
+| DELETE | `auth/sessions` | session | 204, revokes every session of the user |
+| GET | `workspaces` | session | the user's workspaces with the user's role |
+| POST | `workspaces` | session | 201; the creator becomes `developer`; 409 when the slug is in use |
+| GET | `workspaces/{id}/members` | member | the members |
+| GET | `workspaces/{id}/invitations` | developer | the pending invitations |
+| POST | `workspaces/{id}/invitations` | developer | 201 with the raw token, shown once; 409 for a member or a second pending invitation |
+| POST | `invitations/accept` | the invited user | 200, the workspace and the role |
+| DELETE | `invitations/{id}` | developer | 204, revokes it; 404 when it is no longer pending |
+
+A session is a 32-byte random token. Send it as `Authorization: Bearer
+<token>` or in the `propty_session` cookie that `register` and `login` set.
+The database stores only the SHA-256 of the token. A session lasts 7 days,
+and so does an invitation. Passwords are hashed with Argon2id.
+
+Roles are `developer`, `client`, `property_manager`, and `tenant`. Only a
+`developer` invites, revokes, and lists invitations. A user who is not a
+member of a workspace gets 404 `workspace not found` for every route under
+it; a member without the role gets 403.
+
+Handlers take the signed-in user as `CurrentUser` and the request body as
+`propty_core::extract::Json<T>`; a body that does not parse is a 400 in the
+error contract, and a path argument that is not a UUID is a 404.
 
 ## Conventions
 
@@ -140,4 +178,6 @@ docs/checkpoints/  what has been built at each step
 - An unmatched path under `/api` answers a JSON 404, never HTML. Every other
   unmatched path answers the app, except a missing `/assets/*` file, a
   trailing slash, and any path with a `.` or `..` segment, which answer 404.
-- `/api/v1/identity` is mounted with no routes until Slice 01.
+- A request body that does not parse is a 400 `bad_request` with the parser's
+  message, and a path argument that is not a UUID is a 404 `route not found`.
+  Use `propty_core::extract::{Json, Path}` so this holds.

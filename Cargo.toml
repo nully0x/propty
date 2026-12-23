@@ -12,24 +12,33 @@ propty-core = { path = "crates/core" }
 propty-identity = { path = "crates/identity" }
 
 anyhow = "1"
+argon2 = "0.6"
 axum = "0.8"
+axum-extra = { version = "0.12", features = ["cookie", "with-rejection"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 mime_guess = "2"
+rand = "0.10"
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 sqlx = { version = "0.9", features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
     "macros",
     "migrate",
+    "uuid",
+    "chrono",
 ] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

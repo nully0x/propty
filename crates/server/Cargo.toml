@@ -14,12 +14,14 @@ clap.workspace = true
 mime_guess.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-sqlx.workspace = true
+propty-identity = { workspace = true, features = ["testing"] }
 tower.workspace = true
 
 [lints]

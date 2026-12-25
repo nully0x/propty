@@ -60,3 +60,162 @@ h3 {
   margin: 0;
   font-weight: 600;
 }
+
+/* shell */
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--s-3) var(--s-4);
+  border-bottom: 1px solid var(--line);
+}
+
+.bar nav {
+  display: flex;
+  gap: var(--s-3);
+  align-items: center;
+}
+
+.bar a {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.who {
+  color: var(--dim);
+}
+
+main {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: var(--s-5) var(--s-4);
+  display: grid;
+  gap: var(--s-4);
+}
+
+.card {
+  padding: var(--s-4);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.card h2 {
+  margin-bottom: var(--s-3);
+}
+
+.card h3 {
+  margin: var(--s-3) 0;
+  font-size: 0.95rem;
+}
+
+.hint {
+  color: var(--dim);
+  font-size: 0.85rem;
+}
+
+form {
+  display: grid;
+  gap: var(--s-3);
+  margin-top: var(--s-3);
+}
+
+form.row {
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  align-items: end;
+}
+
+.field {
+  display: grid;
+  gap: var(--s-1);
+}
+
+.field > .label {
+  color: var(--dim);
+  font-size: 0.8rem;
+}
+
+.error {
+  color: var(--red);
+  font-size: 0.8rem;
+}
+
+input,
+select {
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: var(--s-2) var(--s-3);
+}
+
+input:disabled {
+  color: var(--faint);
+}
+
+button {
+  font: inherit;
+  color: var(--ink);
+  background: var(--hover);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: var(--s-2) var(--s-3);
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.toggle {
+  display: grid;
+  gap: var(--s-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--s-3);
+}
+
+.toggle legend {
+  color: var(--dim);
+  font-size: 0.8rem;
+  padding: 0 var(--s-1);
+}
+
+.notice {
+  color: var(--red);
+  background: var(--panel);
+  border: 1px solid var(--red);
+  border-radius: var(--radius);
+  padding: var(--s-2) var(--s-3);
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s-2);
+}
+
+.list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s-3);
+  padding: var(--s-2) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.invite-link {
+  display: flex;
+  gap: var(--s-2);
+  align-items: center;
+  word-break: break-all;
+}

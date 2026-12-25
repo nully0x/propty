@@ -1,25 +1,35 @@
-// Seam tests for the identity API. Every request goes through the router,
-// the extractors, and a fresh database that the sqlx harness migrates from
-// migrations/. Run them with `just test`, which provides DATABASE_URL.
+// Seam tests for the HTTP adapter: every request goes through the routing
+// table, the extractors, the real service, the real crypto adapter, and the
+// in-memory repositories. No Postgres is needed here; tests/postgres.rs
+// covers the SQL adapter against a real database.
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use propty_core::AppState;
-use propty_identity::token_hash;
+use propty_core::{MembershipId, Role, UserId, WorkspaceId};
+use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
+use propty_identity::adapters::http::{CookieOptions, router};
+use propty_identity::domain::{InvitationStatus, Membership, Scope};
+use propty_identity::in_memory::InMemory;
+use propty_identity::{IdentityService, IdentityUseCases};
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const PASSWORD: &str = "correct horse battery staple";
 const BASE: &str = "/api/v1/identity";
 
-fn app(pool: PgPool) -> Router {
-    Router::new().nest(
-        "/api/v1/identity",
-        propty_identity::router().with_state(AppState { db: pool }),
-    )
+fn app(secure: bool) -> (Router, InMemory) {
+    let store = InMemory::default();
+    let identity: Arc<dyn IdentityUseCases> = Arc::new(IdentityService::new(
+        Arc::new(store.clone()),
+        Arc::new(ArgonHasher),
+        Arc::new(RandomTokens),
+    ));
+    let router = router(identity, CookieOptions { secure });
+    (Router::new().nest(BASE, router), store)
 }
 
 #[derive(Clone)]
@@ -31,10 +41,6 @@ enum Credential {
 
 fn bearer(token: &str) -> Option<Credential> {
     Some(Credential::Bearer(token.to_owned()))
-}
-
-fn register_body(email: &str) -> Value {
-    json!({ "email": email, "password": PASSWORD, "full_name": "Test User" })
 }
 
 async fn send(
@@ -60,10 +66,9 @@ async fn send_raw(
     } else {
         format!("{BASE}{path}")
     };
-    let path = path.as_str();
     let mut request = Request::builder()
         .method(method)
-        .uri(path)
+        .uri(path.as_str())
         .header(header::CONTENT_TYPE, "application/json");
     request = match credential {
         Some(Credential::Bearer(token)) => {
@@ -88,12 +93,43 @@ async fn send_raw(
     (status, headers, value)
 }
 
+fn register_body(email: &str, starting_role: &str) -> Value {
+    json!({
+        "email": email,
+        "password": PASSWORD,
+        "full_name": "Test User",
+        "workspace_name": "Acme Homes",
+        "starting_role": starting_role,
+    })
+}
+
+/// Registers a developer and returns (user id, token, her workspace id).
+async fn developer(app: &Router, email: &str) -> (String, String, String) {
+    let (status, _, body) = send(
+        app,
+        "POST",
+        "/register",
+        Some(register_body(email, "developer")),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    (
+        body["user"]["id"].as_str().expect("user id").to_owned(),
+        body["token"].as_str().expect("token").to_owned(),
+        body["memberships"][0]["workspace_id"]
+            .as_str()
+            .expect("workspace id")
+            .to_owned(),
+    )
+}
+
 async fn register(app: &Router, email: &str) -> (String, String) {
     let (status, _, body) = send(
         app,
         "POST",
-        "/auth/register",
-        Some(register_body(email)),
+        "/register",
+        Some(register_body(email, "client")),
         None,
     )
     .await;
@@ -104,90 +140,43 @@ async fn register(app: &Router, email: &str) -> (String, String) {
     )
 }
 
-async fn login(app: &Router, email: &str, password: &str) -> (StatusCode, Value) {
-    let body = json!({ "email": email, "password": password });
-    let (status, _, body) = send(app, "POST", "/auth/login", Some(body), None).await;
-    (status, body)
-}
-
-async fn create_workspace(app: &Router, token: &str, slug: &str) -> String {
-    let body = json!({ "name": "Acme Homes", "slug": slug });
-    let (status, _, body) = send(app, "POST", "/workspaces", Some(body), bearer(token)).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body["id"].as_str().expect("workspace id").to_owned()
-}
-
 async fn invite(
     app: &Router,
     token: &str,
     workspace: &str,
     email: &str,
     role: &str,
+    scope: Value,
 ) -> (StatusCode, Value) {
+    let mut body = json!({ "email": email, "role": role, "scope_type": scope["scope_type"] });
+    if let Some(id) = scope.get("scope_id") {
+        body["scope_id"] = id.clone();
+    }
     let path = format!("/workspaces/{workspace}/invitations");
-    let body = json!({ "email": email, "role": role });
     let (status, _, body) = send(app, "POST", &path, Some(body), bearer(token)).await;
     (status, body)
 }
 
-async fn accept(app: &Router, token: &str, invitation_token: &str) -> (StatusCode, Value) {
-    let body = json!({ "token": invitation_token });
-    let (status, _, body) = send(
-        app,
-        "POST",
-        "/invitations/accept",
-        Some(body),
-        bearer(token),
-    )
-    .await;
-    (status, body)
+async fn accept(
+    app: &Router,
+    credential: Option<Credential>,
+    body: Value,
+) -> (StatusCode, HeaderMap, Value) {
+    send(app, "POST", "/invitations/accept", Some(body), credential).await
 }
 
-async fn add_member(pool: &PgPool, workspace: &str, user: &str, role: &str) {
-    sqlx::query(
-        "insert into memberships (workspace_id, user_id, role)
-         values ($1, $2, $3::membership_role)",
-    )
-    .bind(Uuid::parse_str(workspace).expect("workspace id"))
-    .bind(Uuid::parse_str(user).expect("user id"))
-    .bind(role)
-    .execute(pool)
-    .await
-    .expect("insert membership");
-}
-
-async fn insert_invitation(
-    pool: &PgPool,
-    workspace: &str,
-    email: &str,
-    token: &str,
-    expires_in: &str,
-    created_by: &str,
-) {
-    sqlx::query(
-        "insert into invitations (id, workspace_id, email, role, token_hash, expires_at, created_by)
-         values ($1, $2, $3, 'client', $4, now() + $6::interval, $5)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(Uuid::parse_str(workspace).expect("workspace id"))
-    .bind(email)
-    .bind(token_hash(token))
-    .bind(Uuid::parse_str(created_by).expect("user id"))
-    .bind(expires_in)
-        .execute(pool)
-        .await
-        .expect("insert invitation");
-}
-
-async fn role_in(pool: &PgPool, workspace: &str, user: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>(
-        "select role::text from memberships where workspace_id = $1 and user_id = $2",
-    )
-    .bind(Uuid::parse_str(workspace).expect("workspace id"))
-    .bind(Uuid::parse_str(user).expect("user id"))
-    .fetch_optional(pool)
-    .await
-    .expect("read membership")
+fn add_member(store: &InMemory, workspace: &str, user: &str, role: Role, scope: Scope) {
+    store.edit(|data| {
+        data.memberships.push(Membership {
+            id: MembershipId(Uuid::new_v4()),
+            workspace_id: WorkspaceId(Uuid::parse_str(workspace).expect("uuid")),
+            user_id: UserId(Uuid::parse_str(user).expect("uuid")),
+            role,
+            scope,
+            invited_by: None,
+            created_at: chrono::Utc::now(),
+        });
+    });
 }
 
 fn assert_error(
@@ -203,66 +192,39 @@ fn assert_error(
     assert_eq!(body["error"]["message"], want_message, "{context}: {body}");
 }
 
-fn protected_routes(
-    workspace: &str,
-    invitation: &str,
-) -> Vec<(&'static str, String, Option<Value>)> {
-    vec![
-        ("GET", "/auth/me".into(), None),
-        ("POST", "/auth/logout".into(), None),
-        ("DELETE", "/auth/sessions".into(), None),
-        ("GET", "/workspaces".into(), None),
-        (
-            "POST",
-            "/workspaces".into(),
-            Some(json!({ "name": "Acme", "slug": "acme" })),
-        ),
-        ("GET", format!("/workspaces/{workspace}/members"), None),
+#[tokio::test]
+async fn every_protected_route_rejects_a_missing_or_dead_session() {
+    let (app, _) = app(false);
+    let (_, _, workspace) = developer(&app, "live@example.com").await;
+    let (_, dead) = register(&app, "dead@example.com").await;
+    send(&app, "POST", "/logout", None, bearer(&dead)).await;
+    let invitation = Uuid::new_v4().to_string();
+
+    let routes: [(&str, String, Option<Value>); 5] = [
+        ("GET", "/me".into(), None),
+        ("POST", "/logout".into(), None),
         ("GET", format!("/workspaces/{workspace}/invitations"), None),
         (
             "POST",
             format!("/workspaces/{workspace}/invitations"),
-            Some(json!({ "email": "x@y.z", "role": "client" })),
+            Some(json!({ "email": "x@y.z", "role": "client", "scope_type": "workspace" })),
         ),
         (
             "POST",
-            "/invitations/accept".into(),
-            Some(json!({ "token": "x" })),
+            format!("/workspaces/{workspace}/invitations/{invitation}/revoke"),
+            None,
         ),
-        ("DELETE", format!("/invitations/{invitation}"), None),
-    ]
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn every_protected_route_rejects_a_missing_or_dead_session(pool: PgPool) {
-    let app = app(pool.clone());
-    let (_, revoked) = register(&app, "revoked@example.com").await;
-    send(&app, "POST", "/auth/logout", None, bearer(&revoked)).await;
-    let (_, expired) = register(&app, "expired@example.com").await;
-    sqlx::query(
-        "update sessions set expires_at = now() - interval '1 second' where token_hash = $1",
-    )
-    .bind(token_hash(&expired))
-    .execute(&pool)
-    .await
-    .expect("expire the session");
-
-    let rejected: [(&str, Option<Credential>); 6] = [
+    ];
+    let rejected: [(&str, Option<Credential>); 5] = [
         ("no credential", None),
         ("empty bearer", Some(Credential::Header("Bearer".into()))),
         ("wrong scheme", Some(Credential::Header("Token abc".into()))),
         ("unknown token", Some(Credential::Bearer("A".repeat(43)))),
-        ("revoked", Some(Credential::Bearer(revoked.clone()))),
-        ("expired", Some(Credential::Bearer(expired.clone()))),
+        ("logged out", Some(Credential::Bearer(dead.clone()))),
     ];
 
-    let workspace = Uuid::new_v4().to_string();
-    let invitation = Uuid::new_v4().to_string();
-    for (index, (method, path, body)) in protected_routes(&workspace, &invitation)
-        .into_iter()
-        .enumerate()
-    {
-        // Logout and revoke-all end the live session, so each route gets its own.
+    for (index, (method, path, body)) in routes.into_iter().enumerate() {
+        // Logout ends the live session, so each route gets its own.
         let (_, live) = register(&app, &format!("live-{index}@example.com")).await;
         for (label, credential) in &rejected {
             let context = format!("{label}: {method} {path}");
@@ -277,383 +239,103 @@ async fn every_protected_route_rejects_a_missing_or_dead_session(pool: PgPool) {
                 &context,
             );
         }
-
         let (status, _, _) = send(&app, method, &path, body, bearer(&live)).await;
         assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
     }
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_session_works_as_a_bearer_token_and_as_a_cookie(pool: PgPool) {
-    let app = app(pool.clone());
-    let (status, headers, body) = send(
-        &app,
-        "POST",
-        "/auth/register",
-        Some(register_body("cookie@example.com")),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let token = body["token"].as_str().expect("token").to_owned();
-
-    let cookie = headers
-        .get(header::SET_COOKIE)
-        .expect("register sets the session cookie")
-        .to_str()
-        .expect("visible ASCII");
-    assert!(
-        cookie.contains(&format!("propty_session={token}")),
-        "{cookie}"
-    );
-    assert!(cookie.contains("HttpOnly"), "{cookie}");
-    assert!(cookie.contains("SameSite=Lax"), "{cookie}");
-
-    for credential in [
-        Credential::Bearer(token.clone()),
-        Credential::Cookie(format!("propty_session={token}")),
-    ] {
-        let (status, _, me) = send(&app, "GET", "/auth/me", None, Some(credential)).await;
-        assert_eq!(status, StatusCode::OK, "{me}");
-        assert_eq!(me["email"], "cookie@example.com", "{me}");
-    }
-
-    let other = Credential::Cookie(format!("other_cookie={token}"));
-    let (status, _, _) = send(&app, "GET", "/auth/me", None, Some(other)).await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "only propty_session is read"
-    );
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn workspace_routes_follow_the_role_table(pool: PgPool) {
-    let app = app(pool.clone());
-    let (developer, developer_token) = register(&app, "developer@example.com").await;
-    let workspace = create_workspace(&app, &developer_token, "acme").await;
-    assert_eq!(
-        role_in(&pool, &workspace, &developer).await.as_deref(),
-        Some("developer"),
-        "the creator becomes a developer"
-    );
-
-    let mut members: Vec<(&str, String)> = Vec::new();
-    for (role, email) in [
-        ("client", "client@example.com"),
-        ("property_manager", "pm@example.com"),
-        ("tenant", "tenant@example.com"),
-    ] {
-        let (id, token) = register(&app, email).await;
-        add_member(&pool, &workspace, &id, role).await;
-        members.push((role, token));
-    }
-    let (_, outsider) = register(&app, "outsider@example.com").await;
-
-    let members_path = format!("/workspaces/{workspace}/members");
-    let invitations_path = format!("/workspaces/{workspace}/invitations");
-    let (status, body) = invite(
-        &app,
-        &developer_token,
-        &workspace,
-        "new@example.com",
-        "client",
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let invitation = body["id"].as_str().expect("invitation id").to_owned();
-    let revoke_path = format!("/invitations/{invitation}");
-    let invite_body = json!({ "email": "another@example.com", "role": "client" });
-
-    type Case = (
-        String,
-        String,
-        &'static str,
-        String,
-        Option<Value>,
-        StatusCode,
-        &'static str,
-    );
-    let mut cases: Vec<Case> = vec![
-        (
-            "developer lists members".into(),
-            developer_token.clone(),
-            "GET",
-            members_path.clone(),
-            None,
-            StatusCode::OK,
-            "",
-        ),
-        (
-            "developer lists invitations".into(),
-            developer_token.clone(),
-            "GET",
-            invitations_path.clone(),
-            None,
-            StatusCode::OK,
-            "",
-        ),
-        (
-            "outsider lists members".into(),
-            outsider.clone(),
-            "GET",
-            members_path.clone(),
-            None,
-            StatusCode::NOT_FOUND,
-            "not_found",
-        ),
-        (
-            "outsider lists invitations".into(),
-            outsider.clone(),
-            "GET",
-            invitations_path.clone(),
-            None,
-            StatusCode::NOT_FOUND,
-            "not_found",
-        ),
-        (
-            "outsider invites".into(),
-            outsider.clone(),
+#[tokio::test]
+async fn a_session_works_as_a_bearer_token_and_as_a_cookie_with_the_right_flags() {
+    for secure in [false, true] {
+        let (app, _) = app(secure);
+        let (status, headers, body) = send(
+            &app,
             "POST",
-            invitations_path.clone(),
-            Some(invite_body.clone()),
-            StatusCode::NOT_FOUND,
-            "not_found",
-        ),
-        (
-            "outsider revokes".into(),
-            outsider.clone(),
-            "DELETE",
-            revoke_path.clone(),
+            "/register",
+            Some(register_body("cookie@example.com", "client")),
             None,
-            StatusCode::NOT_FOUND,
-            "not_found",
-        ),
-    ];
-    for (role, token) in &members {
-        cases.push((
-            format!("{role} lists members"),
-            token.clone(),
-            "GET",
-            members_path.clone(),
-            None,
-            StatusCode::OK,
-            "",
-        ));
-        cases.push((
-            format!("{role} lists invitations"),
-            token.clone(),
-            "GET",
-            invitations_path.clone(),
-            None,
-            StatusCode::FORBIDDEN,
-            "forbidden",
-        ));
-        cases.push((
-            format!("{role} invites"),
-            token.clone(),
-            "POST",
-            invitations_path.clone(),
-            Some(invite_body.clone()),
-            StatusCode::FORBIDDEN,
-            "forbidden",
-        ));
-        cases.push((
-            format!("{role} revokes"),
-            token.clone(),
-            "DELETE",
-            revoke_path.clone(),
-            None,
-            StatusCode::FORBIDDEN,
-            "forbidden",
-        ));
-    }
-    cases.push((
-        "developer invites".into(),
-        developer_token.clone(),
-        "POST",
-        invitations_path.clone(),
-        Some(invite_body.clone()),
-        StatusCode::CREATED,
-        "",
-    ));
-    cases.push((
-        "developer revokes".into(),
-        developer_token.clone(),
-        "DELETE",
-        revoke_path.clone(),
-        None,
-        StatusCode::NO_CONTENT,
-        "",
-    ));
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let token = body["token"].as_str().expect("token").to_owned();
+        let cookie = headers
+            .get(header::SET_COOKIE)
+            .expect("register sets the cookie")
+            .to_str()
+            .expect("ASCII")
+            .to_owned();
+        assert!(
+            cookie.starts_with(&format!("propty_session={token};")),
+            "{cookie}"
+        );
+        assert!(
+            cookie.contains("HttpOnly")
+                && cookie.contains("SameSite=Lax")
+                && cookie.contains("Path=/"),
+            "{cookie}"
+        );
+        assert_eq!(
+            cookie.contains("Secure"),
+            secure,
+            "secure={secure}: {cookie}"
+        );
 
-    for (label, token, method, path, body, want, code) in cases {
-        let (status, _, response) = send(&app, method, &path, body, bearer(&token)).await;
-        assert_eq!(status, want, "{label}: {response}");
-        if !code.is_empty() {
-            assert_eq!(response["error"]["code"], code, "{label}: {response}");
+        for credential in [
+            Credential::Bearer(token.clone()),
+            Credential::Cookie(format!("propty_session={token}")),
+        ] {
+            let (status, _, me) = send(&app, "GET", "/me", None, Some(credential)).await;
+            assert_eq!(status, StatusCode::OK, "{me}");
+            assert_eq!(me["user"]["email"], "cookie@example.com", "{me}");
+            assert_eq!(me["memberships"][0]["role"], "client", "{me}");
+            assert_eq!(me["memberships"][0]["workspace_name"], "Acme Homes", "{me}");
+            assert_eq!(me["memberships"][0]["scope_type"], "workspace", "{me}");
         }
+
+        let (status, headers, response) = send(&app, "POST", "/logout", None, bearer(&token)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+        let cleared = headers
+            .get(header::SET_COOKIE)
+            .expect("logout clears the cookie")
+            .to_str()
+            .expect("ASCII");
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
+        let (status, _, _) = send(&app, "GET", "/me", None, bearer(&token)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "the session is gone");
     }
-
-    let (status, _, response) = send(&app, "GET", &members_path, None, bearer(&outsider)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
-    assert_eq!(
-        response["error"]["message"], "workspace not found",
-        "hidden from non-members: {response}"
-    );
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn accepting_an_invitation_follows_the_token_table(pool: PgPool) {
-    let app = app(pool.clone());
-    let (developer, developer_token) = register(&app, "developer@example.com").await;
-    let workspace = create_workspace(&app, &developer_token, "acme").await;
-    let (invitee, invitee_token) = register(&app, "invitee@example.com").await;
-    let (outsider_id, outsider) = register(&app, "outsider@example.com").await;
-
-    let (status, body) = invite(
+#[tokio::test]
+async fn register_creates_the_workspace_and_refuses_a_taken_email_or_a_role_that_cannot_start_one()
+{
+    let (app, _) = app(false);
+    let (status, _, body) = send(
         &app,
-        &developer_token,
-        &workspace,
-        "invitee@example.com",
-        "tenant",
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let token = body["token"]
-        .as_str()
-        .expect("the raw token is returned once")
-        .to_owned();
-    assert_eq!(token.len(), 43, "{token}");
-    let invitation = body["id"].as_str().expect("invitation id").to_owned();
-
-    let (status, response) = accept(&app, &outsider, &token).await;
-    assert_error(
-        status,
-        &response,
-        StatusCode::FORBIDDEN,
-        "forbidden",
-        "forbidden",
-        "another email",
-    );
-    assert_eq!(
-        role_in(&pool, &workspace, &outsider_id).await,
+        "POST",
+        "/register",
+        Some(register_body("ada@example.com", "developer")),
         None,
-        "no membership for another email"
-    );
-
-    let (status, response) = accept(&app, &invitee_token, "unknown-token").await;
-    assert_error(
-        status,
-        &response,
-        StatusCode::NOT_FOUND,
-        "not_found",
-        "invitation not found",
-        "unknown token",
-    );
-
-    insert_invitation(
-        &pool,
-        &workspace,
-        "expired@example.com",
-        "expired-token",
-        "-1 day",
-        &developer,
-    )
-    .await;
-    let (status, response) = accept(&app, &invitee_token, "expired-token").await;
-    assert_error(
-        status,
-        &response,
-        StatusCode::NOT_FOUND,
-        "not_found",
-        "invitation not found",
-        "expired",
-    );
-
-    let (status, body) = invite(
-        &app,
-        &developer_token,
-        &workspace,
-        "revoked@example.com",
-        "client",
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let revoked_token = body["token"].as_str().expect("token").to_owned();
-    let path = format!(
-        "/invitations/{}",
-        body["id"].as_str().expect("invitation id")
+    assert_eq!(body["memberships"][0]["role"], "developer", "{body}");
+    assert!(
+        body["memberships"][0]["workspace_slug"]
+            .as_str()
+            .unwrap()
+            .starts_with("acme-homes-"),
+        "{body}"
     );
-    let (status, _, response) = send(&app, "DELETE", &path, None, bearer(&developer_token)).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
-    let (status, response) = accept(&app, &invitee_token, &revoked_token).await;
-    assert_error(
-        status,
-        &response,
-        StatusCode::NOT_FOUND,
-        "not_found",
-        "invitation not found",
-        "revoked",
+    assert!(
+        body.get("password_hash").is_none() && body["user"].get("password_hash").is_none(),
+        "{body}"
     );
-
-    let (status, response) = accept(&app, &invitee_token, &token).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["workspace_id"], workspace, "{response}");
-    assert_eq!(response["role"], "tenant", "{response}");
-    assert_eq!(
-        role_in(&pool, &workspace, &invitee).await.as_deref(),
-        Some("tenant")
-    );
-    let (status_in_db, accepted_by): (String, Option<Uuid>) =
-        sqlx::query_as("select status::text, accepted_by from invitations where id = $1")
-            .bind(Uuid::parse_str(&invitation).expect("invitation id"))
-            .fetch_one(&pool)
-            .await
-            .expect("read the invitation");
-    assert_eq!(status_in_db, "accepted");
-    assert_eq!(accepted_by, Uuid::parse_str(&invitee).ok());
-
-    let (status, response) = accept(&app, &invitee_token, &token).await;
-    assert_error(
-        status,
-        &response,
-        StatusCode::NOT_FOUND,
-        "not_found",
-        "invitation not found",
-        "a second accept",
-    );
-
-    insert_invitation(
-        &pool,
-        &workspace,
-        "invitee@example.com",
-        "member-token",
-        "7 days",
-        &developer,
-    )
-    .await;
-    let (status, response) = accept(&app, &invitee_token, "member-token").await;
-    assert_error(
-        status,
-        &response,
-        StatusCode::CONFLICT,
-        "conflict",
-        "already a member",
-        "a member cannot accept again",
-    );
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn conflicts_and_bad_credentials_answer_consistently(pool: PgPool) {
-    let app = app(pool.clone());
-    register(&app, "a@example.com").await;
 
     let (status, _, response) = send(
         &app,
         "POST",
-        "/auth/register",
-        Some(register_body("A@Example.com")),
+        "/register",
+        Some(register_body("ADA@example.com", "client")),
         None,
     )
     .await;
@@ -663,14 +345,43 @@ async fn conflicts_and_bad_credentials_answer_consistently(pool: PgPool) {
         StatusCode::CONFLICT,
         "conflict",
         "email already in use",
-        "register, other case",
+        "a taken email",
     );
 
+    for role in ["tenant", "property_manager", "owner"] {
+        let (status, _, response) = send(
+            &app,
+            "POST",
+            "/register",
+            Some(register_body("new@example.com", role)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{role}: {response}");
+        assert_eq!(
+            response["error"]["code"], "bad_request",
+            "{role}: {response}"
+        );
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("starting_role"),
+            "{role}: {response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn login_answers_the_same_401_for_a_wrong_password_and_an_unknown_email() {
+    let (app, _) = app(false);
+    developer(&app, "dev@example.com").await;
     for (label, email, password) in [
-        ("wrong password", "a@example.com", "wrong password"),
+        ("wrong password", "dev@example.com", "wrong password"),
         ("unknown email", "nobody@example.com", PASSWORD),
     ] {
-        let (status, response) = login(&app, email, password).await;
+        let body = json!({ "email": email, "password": password });
+        let (status, _, response) = send(&app, "POST", "/login", Some(body), None).await;
         assert_error(
             status,
             &response,
@@ -680,106 +391,459 @@ async fn conflicts_and_bad_credentials_answer_consistently(pool: PgPool) {
             label,
         );
     }
+    let body = json!({ "email": " Dev@Example.com ", "password": PASSWORD });
+    let (status, _, response) = send(&app, "POST", "/login", Some(body), None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(response["token"].as_str().is_some(), "{response}");
+}
 
-    let (_, token) = register(&app, "owner@example.com").await;
-    let workspace = create_workspace(&app, &token, "acme").await;
-    let body = json!({ "name": "Another", "slug": "acme" });
-    let (status, _, response) = send(&app, "POST", "/workspaces", Some(body), bearer(&token)).await;
-    assert_error(
-        status,
-        &response,
-        StatusCode::CONFLICT,
-        "conflict",
-        "slug already in use",
-        "create workspace",
+#[tokio::test]
+async fn invitations_follow_the_matrix_over_http() {
+    let (app, store) = app(false);
+    let (developer_id, developer_token, workspace) = developer(&app, "developer@example.com").await;
+    let property = json!({ "scope_type": "property", "scope_id": Uuid::new_v4().to_string() });
+    let workspace_scope = json!({ "scope_type": "workspace" });
+
+    let mut tokens = Vec::new();
+    for role in ["client", "property_manager", "tenant"] {
+        let (id, token) = register(&app, &format!("{role}@example.com")).await;
+        add_member(
+            &store,
+            &workspace,
+            &id,
+            role.parse().expect("role"),
+            Scope::workspace(),
+        );
+        tokens.push(token);
+    }
+    add_member(
+        &store,
+        &workspace,
+        &developer_id,
+        Role::Developer,
+        Scope::workspace(),
+    );
+    let (client, manager, tenant) = (&tokens[0], &tokens[1], &tokens[2]);
+    let (_, outsider) = register(&app, "outsider@example.com").await;
+
+    let cases: Vec<(&str, &str, &str, Value, StatusCode, &str)> = vec![
+        (
+            "developer invites a client at the workspace",
+            &developer_token,
+            "client",
+            workspace_scope.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "client invites a developer at the workspace",
+            client,
+            "developer",
+            workspace_scope.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "client invites a manager at a property",
+            client,
+            "property_manager",
+            property.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "client invites a tenant at the workspace",
+            client,
+            "tenant",
+            workspace_scope.clone(),
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "client invites a tenant at a property",
+            client,
+            "tenant",
+            property.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "developer invites a tenant at a property",
+            &developer_token,
+            "tenant",
+            property.clone(),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            "manager invites a tenant at a property",
+            manager,
+            "tenant",
+            property.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "tenant invites anyone",
+            tenant,
+            "client",
+            workspace_scope.clone(),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            "a non-member invites",
+            outsider.as_str(),
+            "client",
+            workspace_scope.clone(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+    ];
+    for (index, (label, caller, role, scope, want, code)) in cases.into_iter().enumerate() {
+        let (status, response) = invite(
+            &app,
+            caller,
+            &workspace,
+            &format!("new-{index}@example.com"),
+            role,
+            scope.clone(),
+        )
+        .await;
+        assert_eq!(status, want, "{label}: {response}");
+        if want == StatusCode::CREATED {
+            assert_eq!(response["role"], role, "{label}: {response}");
+            assert_eq!(
+                response["scope_type"], scope["scope_type"],
+                "{label}: {response}"
+            );
+            assert_eq!(
+                response["scope_id"], scope["scope_id"],
+                "{label}: {response}"
+            );
+            assert_eq!(response["status"], "pending", "{label}: {response}");
+            assert!(
+                response["token"].as_str().is_some(),
+                "{label}: the raw token is returned once"
+            );
+            assert!(
+                response.get("token_hash").is_none(),
+                "{label}: the hash never leaves"
+            );
+        } else {
+            assert_eq!(response["error"]["code"], code, "{label}: {response}");
+        }
+    }
+}
+
+fn workspace_scope() -> Value {
+    json!({ "scope_type": "workspace" })
+}
+
+#[tokio::test]
+async fn accepting_creates_an_account_for_a_new_email_and_needs_the_session_for_an_existing_one() {
+    let (app, store) = app(false);
+    let (_, developer_token, workspace) = developer(&app, "developer@example.com").await;
+    let (status, created) = invite(
+        &app,
+        &developer_token,
+        &workspace,
+        "new@example.com",
+        "client",
+        workspace_scope(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().expect("token").to_owned();
+
+    for body in [
+        json!({ "token": token }),
+        json!({ "token": token, "password": PASSWORD }),
+    ] {
+        let (status, _, response) = accept(&app, None, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], "bad_request", "{response}");
+    }
+
+    let body = json!({ "token": token, "password": PASSWORD, "full_name": "New Person" });
+    let (status, headers, response) = accept(&app, None, body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["user"]["email"], "new@example.com", "{response}");
+    assert_eq!(response["memberships"][0]["role"], "client", "{response}");
+    assert_eq!(
+        response["memberships"][0]["workspace_id"], workspace,
+        "{response}"
+    );
+    assert!(
+        headers.get(header::SET_COOKIE).is_some(),
+        "a session cookie is set"
+    );
+    assert!(
+        response["token"].as_str().is_some(),
+        "a session token is returned"
     );
 
-    let (status, response) = invite(&app, &token, &workspace, "owner@example.com", "client").await;
+    let body = json!({ "token": token, "password": PASSWORD, "full_name": "Again" });
+    let (status, _, response) = accept(&app, None, body).await;
     assert_error(
         status,
         &response,
-        StatusCode::CONFLICT,
-        "conflict",
-        "already a member",
-        "invite a member",
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "invitation not found",
+        "a used token",
     );
 
-    let (status, response) = invite(&app, &token, &workspace, "new@example.com", "client").await;
-    assert_eq!(status, StatusCode::CREATED, "{response}");
-    let (status, response) = invite(&app, &token, &workspace, "new@example.com", "tenant").await;
+    let (existing_id, existing_token) = register(&app, "existing@example.com").await;
+    let (_, other_token) = register(&app, "other@example.com").await;
+    let (status, created) = invite(
+        &app,
+        &developer_token,
+        &workspace,
+        "existing@example.com",
+        "client",
+        workspace_scope(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().expect("token").to_owned();
+    let body = json!({ "token": token });
+
+    let (status, _, response) = accept(&app, None, body.clone()).await;
     assert_error(
         status,
         &response,
-        StatusCode::CONFLICT,
-        "conflict",
-        "invitation already pending",
-        "invite twice",
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "authentication required",
+        "no session",
+    );
+    let (status, _, response) = accept(&app, bearer(&other_token), body.clone()).await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "forbidden",
+        "another user's session",
+    );
+    let status_in_store = store
+        .snapshot()
+        .invitations
+        .iter()
+        .find(|i| i.email == "existing@example.com")
+        .expect("invitation")
+        .status;
+    assert_eq!(
+        status_in_store,
+        InvitationStatus::Pending,
+        "nothing changed"
+    );
+
+    let (status, _, response) = accept(&app, bearer(&existing_token), body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["user"]["id"], existing_id, "no new account");
+    let joined = response["memberships"]
+        .as_array()
+        .expect("memberships")
+        .iter()
+        .any(|m| m["workspace_id"] == workspace && m["role"] == "client");
+    assert!(joined, "{response}");
+}
+
+#[tokio::test]
+async fn revoke_is_for_the_inviter_or_the_workspace_creator() {
+    let (app, store) = app(false);
+    let (_, creator_token, workspace) = developer(&app, "creator@example.com").await;
+    let mut members = Vec::new();
+    for local in ["client", "another", "tenant"] {
+        let (id, token) = register(&app, &format!("{local}@example.com")).await;
+        let role = if local == "tenant" {
+            Role::Tenant
+        } else {
+            Role::Client
+        };
+        add_member(&store, &workspace, &id, role, Scope::workspace());
+        members.push(token);
+    }
+    let (client, another, tenant) = (&members[0], &members[1], &members[2]);
+    let (_, outsider) = register(&app, "outsider@example.com").await;
+
+    let (_, by_client) = invite(
+        &app,
+        client,
+        &workspace,
+        "x@example.com",
+        "developer",
+        workspace_scope(),
+    )
+    .await;
+    let (_, by_another) = invite(
+        &app,
+        another,
+        &workspace,
+        "y@example.com",
+        "developer",
+        workspace_scope(),
+    )
+    .await;
+    let (_, pending) = invite(
+        &app,
+        another,
+        &workspace,
+        "z@example.com",
+        "developer",
+        workspace_scope(),
+    )
+    .await;
+    let revoke = |id: &Value| {
+        format!(
+            "/workspaces/{workspace}/invitations/{}/revoke",
+            id["id"].as_str().expect("id")
+        )
+    };
+    let revoke = &revoke;
+
+    let (status, _, response) = send(&app, "POST", &revoke(&by_client), None, bearer(client)).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "the inviter revokes: {response}"
+    );
+    let (status, _, response) = send(
+        &app,
+        "POST",
+        &revoke(&by_another),
+        None,
+        bearer(&creator_token),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "the creator revokes: {response}"
+    );
+    let (status, _, response) = send(
+        &app,
+        "POST",
+        &revoke(&by_another),
+        None,
+        bearer(&creator_token),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "invitation not found",
+        "only a pending invitation",
+    );
+
+    let (status, _, response) = send(&app, "POST", &revoke(&pending), None, bearer(client)).await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "forbidden",
+        "neither inviter nor creator",
+    );
+    let (status, _, response) = send(
+        &app,
+        "POST",
+        &revoke(&pending),
+        None,
+        bearer(outsider.as_str()),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "workspace not found",
+        "a non-member",
+    );
+
+    let list = format!("/workspaces/{workspace}/invitations");
+    let (status, _, listed) = send(&app, "GET", &list, None, bearer(&creator_token)).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed.as_array().expect("array").len(),
+        1,
+        "only the pending one: {listed}"
+    );
+    let (status, _, response) = send(&app, "GET", &list, None, bearer(tenant)).await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "forbidden",
+        "a tenant may not invite, so may not list",
+    );
+    let (status, _, response) = send(&app, "GET", &list, None, bearer(outsider.as_str())).await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "workspace not found",
+        "a non-member lists",
     );
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn invalid_input_answers_400_with_the_field_named(pool: PgPool) {
-    let app = app(pool.clone());
-    let (_, token) = register(&app, "developer@example.com").await;
-    let workspace = create_workspace(&app, &token, "acme").await;
-    let invitations_path = format!("/workspaces/{workspace}/invitations");
+#[tokio::test]
+async fn invalid_input_answers_in_the_error_contract() {
+    let (app, _) = app(false);
+    let (_, token, workspace) = developer(&app, "developer@example.com").await;
+    let invitations = format!("/workspaces/{workspace}/invitations");
 
     let cases = vec![
         (
-            "/auth/register",
-            json!({ "email": "no-at", "password": PASSWORD, "full_name": "A" }),
+            "/register",
+            json!({ "email": "no-at", "password": PASSWORD, "full_name": "A", "workspace_name": "W", "starting_role": "client" }),
             "email",
         ),
         (
-            "/auth/register",
-            json!({ "email": "a@b.c", "password": "short", "full_name": "A" }),
+            "/register",
+            json!({ "email": "a@b.c", "password": "short", "full_name": "A", "workspace_name": "W", "starting_role": "client" }),
             "password",
         ),
         (
-            "/auth/register",
-            json!({ "email": "a@b.c", "password": PASSWORD, "full_name": "  " }),
-            "full_name",
+            "/register",
+            json!({ "email": "a@b.c", "password": PASSWORD, "full_name": "A", "workspace_name": "  ", "starting_role": "client" }),
+            "workspace_name",
         ),
         (
-            "/auth/register",
-            json!({ "email": "a@b.c", "password": PASSWORD }),
-            "full_name",
+            "/register",
+            json!({ "email": "a@b.c", "password": PASSWORD, "full_name": "A", "workspace_name": "W" }),
+            "starting_role",
         ),
-        ("/auth/login", json!({ "email": "a@b.c" }), "password"),
+        ("/login", json!({ "email": "a@b.c" }), "password"),
         (
-            "/workspaces",
-            json!({ "name": "A", "slug": "Acme" }),
-            "slug",
-        ),
-        (
-            "/workspaces",
-            json!({ "name": "A", "slug": "-acme" }),
-            "slug",
-        ),
-        ("/workspaces", json!({ "name": "A", "slug": "ab" }), "slug"),
-        (
-            "/workspaces",
-            json!({ "name": "", "slug": "fresh" }),
-            "name",
-        ),
-        (
-            invitations_path.as_str(),
-            json!({ "email": "bad", "role": "client" }),
+            invitations.as_str(),
+            json!({ "email": "bad", "role": "client", "scope_type": "workspace" }),
             "email",
         ),
         (
-            invitations_path.as_str(),
-            json!({ "email": "a@b.c", "role": "owner" }),
-            "unknown variant",
+            invitations.as_str(),
+            json!({ "email": "a@b.c", "role": "owner", "scope_type": "workspace" }),
+            "role",
         ),
         (
-            invitations_path.as_str(),
-            json!({ "email": "a@b.c" }),
-            "role",
+            invitations.as_str(),
+            json!({ "email": "a@b.c", "role": "client", "scope_type": "building" }),
+            "scope_type",
+        ),
+        (
+            invitations.as_str(),
+            json!({ "email": "a@b.c", "role": "tenant", "scope_type": "property" }),
+            "scope_id",
         ),
         ("/invitations/accept", json!({}), "token"),
     ];
-
     for (path, body, needle) in cases {
         let (status, _, response) = send(&app, "POST", path, Some(body), bearer(&token)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
@@ -795,14 +859,14 @@ async fn invalid_input_answers_400_with_the_field_named(pool: PgPool) {
     }
 
     let (status, headers, response) =
-        send_raw(&app, "POST", "/auth/register", b"{not json".to_vec(), None).await;
+        send_raw(&app, "POST", "/register", b"{not json".to_vec(), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
     assert_eq!(response["error"]["code"], "bad_request", "{response}");
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .expect("content type")
         .to_str()
-        .expect("visible ASCII");
+        .expect("ASCII");
     assert!(
         content_type.starts_with("application/json"),
         "{content_type}"
@@ -811,7 +875,7 @@ async fn invalid_input_answers_400_with_the_field_named(pool: PgPool) {
     let (status, _, response) = send(
         &app,
         "GET",
-        "/workspaces/not-a-uuid/members",
+        "/workspaces/not-a-uuid/invitations",
         None,
         bearer(&token),
     )
@@ -822,67 +886,6 @@ async fn invalid_input_answers_400_with_the_field_named(pool: PgPool) {
         StatusCode::NOT_FOUND,
         "not_found",
         "route not found",
-        "non-uuid path",
+        "a non-uuid path",
     );
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn sessions_are_revoked_one_by_one_or_all_at_once(pool: PgPool) {
-    let app = app(pool.clone());
-    register(&app, "user@example.com").await;
-    let (status, first) = login(&app, "user@example.com", PASSWORD).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    let (_, second) = login(&app, "user@example.com", PASSWORD).await;
-    let first = first["token"].as_str().expect("token").to_owned();
-    let second = second["token"].as_str().expect("token").to_owned();
-    assert_ne!(first, second, "every login starts its own session");
-
-    let (status, headers, response) =
-        send(&app, "POST", "/auth/logout", None, bearer(&first)).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
-    let cookie = headers
-        .get(header::SET_COOKIE)
-        .expect("logout clears the cookie")
-        .to_str()
-        .expect("visible ASCII");
-    assert!(cookie.contains("Max-Age=0"), "{cookie}");
-
-    let (status, _, _) = send(&app, "GET", "/auth/me", None, bearer(&first)).await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "the logged-out session is dead"
-    );
-    let (status, _, _) = send(&app, "GET", "/auth/me", None, bearer(&second)).await;
-    assert_eq!(status, StatusCode::OK, "the other session lives");
-
-    let (status, _, response) = send(&app, "DELETE", "/auth/sessions", None, bearer(&second)).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
-    let (status, _, _) = send(&app, "GET", "/auth/me", None, bearer(&second)).await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "revoke-all kills every session"
-    );
-}
-
-#[sqlx::test(migrations = "../../migrations")]
-async fn the_database_stores_hashes_never_secrets(pool: PgPool) {
-    let app = app(pool.clone());
-    let (user, token) = register(&app, "user@example.com").await;
-
-    let (password_hash, stored_token): (String, String) = sqlx::query_as(
-        "select users.password_hash, sessions.token_hash
-         from sessions join users on users.id = sessions.user_id
-         where users.id = $1",
-    )
-    .bind(Uuid::parse_str(&user).expect("user id"))
-    .fetch_one(&pool)
-    .await
-    .expect("read the stored secrets");
-
-    assert!(password_hash.starts_with("$argon2id$"), "{password_hash}");
-    assert_ne!(password_hash, PASSWORD);
-    assert_eq!(stored_token, token_hash(&token));
-    assert_ne!(stored_token, token);
 }

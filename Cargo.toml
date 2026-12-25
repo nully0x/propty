@@ -13,6 +13,7 @@ propty-identity = { path = "crates/identity" }
 
 anyhow = "1"
 argon2 = "0.6"
+async-trait = "0.1"
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie", "with-rejection"] }
 base64 = "0.22"

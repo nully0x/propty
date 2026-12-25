@@ -6,16 +6,9 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-axum.workspace = true
-axum-extra.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-sqlx.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

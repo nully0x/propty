@@ -1,72 +1,82 @@
-mod ui;
+mod config;
+mod state;
+mod static_assets;
 
-use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::Context;
 use axum::routing::get;
 use axum::{Json, Router};
 use clap::Parser;
-use propty_core::AppState;
+use propty_identity::IdentityService;
+use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
+use propty_identity::adapters::http::{CookieOptions, router as identity_router};
+use propty_identity::adapters::postgres::Postgres;
 use serde::Serialize;
+use sqlx::PgPool;
+use sqlx::migrate::Migrator;
+use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
-// No Debug derive: the database URL carries a password.
-#[derive(Parser)]
-#[command(
-    name = "propty-server",
-    about = "Serves the propty API and UI from one binary"
-)]
-struct Args {
-    /// IP address to listen on. 0.0.0.0 reaches every interface.
-    #[arg(long, env = "HOST", default_value = "127.0.0.1")]
-    host: IpAddr,
+use crate::config::Config;
+use crate::state::AppState;
 
-    /// Port to listen on.
-    #[arg(
-        long,
-        env = "PORT",
-        default_value = "4000",
-        value_parser = clap::value_parser!(u16).range(1..)
-    )]
-    port: u16,
+/// Every SQL file in `migrations/`, in version order. Relative to this crate.
+pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
-    #[arg(long, env = "DATABASE_URL")]
-    database_url: String,
+/// How long a request waits for a connection before it fails.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    #[arg(
-        long,
-        env = "PROPTY_DB_MAX_CONNECTIONS",
-        default_value_t = 10,
-        value_parser = clap::value_parser!(u32).range(1..)
-    )]
-    db_max_connections: u32,
+/// Why the server could not get a ready database.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error("the database refused the connection: {0}")]
+    Connect(#[from] sqlx::Error),
+    #[error("a migration failed: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
-impl Args {
-    fn listen_address(&self) -> SocketAddr {
-        SocketAddr::new(self.host, self.port)
-    }
+/// Connects to Postgres, applies every pending migration, and returns the
+/// pool. Call it before binding the listener, so the server never accepts
+/// traffic on a schema it was not built for.
+pub async fn connect(database_url: &str, max_connections: u32) -> Result<PgPool, ConnectError> {
+    let pool = PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .connect(database_url)
+        .await?;
+    MIGRATOR.run(&pool).await?;
+    Ok(pool)
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    use anyhow::Context;
-
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let args = Args::parse();
+    let config = Config::parse();
+    let db = connect(&config.database_url, config.db_max_connections).await?;
+    tracing::info!(migrations = MIGRATOR.iter().count(), "database ready");
 
-    // Migrate before the server accepts traffic.
-    let db = propty_core::db::connect(&args.database_url, args.db_max_connections).await?;
-    tracing::info!(
-        migrations = propty_core::db::MIGRATOR.iter().count(),
-        "database ready"
+    // Adapters go into the services, the services into the state, and the
+    // state into the router. Nothing else in this crate knows a concrete type.
+    let identity = Arc::new(IdentityService::new(
+        Arc::new(Postgres::new(db)),
+        Arc::new(ArgonHasher),
+        Arc::new(RandomTokens),
+    ));
+    let app = router(
+        AppState { identity },
+        CookieOptions {
+            secure: config.cookie_secure,
+        },
     );
 
-    let address = args.listen_address();
+    let address = config.listen_address();
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("listen on {address}"))?;
@@ -74,17 +84,19 @@ async fn main() -> anyhow::Result<()> {
         listen = %listener.local_addr()?,
         "propty-server listening"
     );
-    axum::serve(listener, router(AppState { db })).await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
-fn router(state: AppState) -> Router {
-    let api: Router<AppState> = Router::new()
-        .route("/health", get(health))
-        .nest("/identity", propty_identity::router());
+/// The API under `/api/v1`, plus the UI for every other path.
+fn router(state: AppState, cookies: CookieOptions) -> Router {
     Router::new()
-        .nest("/api/v1", api.with_state(state))
-        .fallback(ui::serve)
+        .route("/api/v1/health", get(health))
+        .nest(
+            "/api/v1/identity",
+            identity_router(state.identity.clone(), cookies),
+        )
+        .fallback(static_assets::serve)
 }
 
 #[derive(Serialize)]
@@ -101,20 +113,24 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderName, Request, StatusCode, header};
     use axum::response::Response;
-    use clap::{CommandFactory, Parser};
-    use propty_core::{AppState, db::DbPool};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
+    use propty_identity::in_memory::InMemory;
     use tower::ServiceExt;
 
-    use crate::{Args, router};
+    use super::*;
 
     const ROUTE_NOT_FOUND: &str = r#"{"error":{"code":"not_found","message":"route not found"}}"#;
 
-    // Never connects; routing tests do not touch the database.
+    /// The real identity service over the in-memory repositories; the
+    /// routing tests do not touch the database.
     fn state() -> AppState {
-        let db = DbPool::connect_lazy("postgres://propty:propty@127.0.0.1:1/propty")
-            .expect("the test URL parses");
-        AppState { db }
+        AppState {
+            identity: Arc::new(IdentityService::new(
+                Arc::new(InMemory::default()),
+                Arc::new(ArgonHasher),
+                Arc::new(RandomTokens),
+            )),
+        }
     }
 
     fn request(method: &str, uri: &str) -> Request<Body> {
@@ -126,7 +142,7 @@ mod tests {
     }
 
     async fn send(method: &str, uri: &str) -> Response {
-        router(state())
+        router(state(), CookieOptions { secure: false })
             .oneshot(request(method, uri))
             .await
             .expect("the router serves every request without an error")
@@ -186,9 +202,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_rejects_other_methods() {
-        let response = send("POST", "/api/v1/health").await;
-        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    async fn the_identity_routes_are_mounted() {
+        let response = send("POST", "/api/v1/identity/register").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "an empty body is refused in the error contract"
+        );
+        assert_eq!(header(&response, header::CONTENT_TYPE), "application/json");
+        let response = send("GET", "/api/v1/identity/me").await;
+        assert_json(
+            response,
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"code":"unauthorized","message":"authentication required"}}"#,
+            "/api/v1/identity/me",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -232,7 +261,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_routes_serve_the_entry_page() {
-        for path in ["/settings", "/settings/profile"] {
+        for path in ["/login", "/signup", "/workspaces/abc/invitations"] {
             let response = send("GET", path).await;
             assert_entry_page(&response, path);
         }
@@ -240,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_routes_reject_non_get_methods() {
-        let response = send("POST", "/settings").await;
+        let response = send("POST", "/login").await;
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(header(&response, header::ALLOW), "GET, HEAD");
     }
@@ -258,20 +287,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trailing_slashes_are_not_found() {
-        for path in ["/healthz/", "/settings/", "/assets/"] {
-            let response = send("GET", path).await;
-            assert_json(response, StatusCode::NOT_FOUND, ROUTE_NOT_FOUND, path).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn parent_directory_paths_do_not_reach_the_asset_lookup() {
+    async fn trailing_slashes_and_parent_paths_are_not_found() {
         for path in [
+            "/api/v1/health/",
+            "/login/",
+            "/assets/",
             "/../Cargo.toml",
-            "/../../Cargo.toml",
-            "/assets/../../Cargo.toml",
-            "/a/..",
             "/./index.html",
         ] {
             let response = send("GET", path).await;
@@ -279,72 +300,38 @@ mod tests {
         }
     }
 
-    fn parse(extra: [&str; 2]) -> Result<Args, clap::Error> {
-        Args::try_parse_from([
-            "propty-server",
-            "--database-url",
-            "postgres://x",
-            extra[0],
-            extra[1],
-        ])
-    }
-
-    #[test]
-    fn host_and_port_form_the_listen_address() {
-        let args = Args::try_parse_from([
-            "propty-server",
-            "--database-url",
-            "postgres://x",
-            "--host",
-            "192.168.100.2",
-            "--port",
-            "4000",
-        ])
-        .expect("a valid host and port");
-        assert_eq!(
-            args.listen_address(),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 2)), 4000)
+    #[tokio::test]
+    async fn connect_fails_on_an_unreachable_database() {
+        // Nothing listens on port 1, so the connection is refused.
+        let error = connect("postgres://propty:propty@127.0.0.1:1/propty", 1)
+            .await
+            .expect_err("port 1 is closed");
+        assert!(
+            matches!(error, ConnectError::Connect(_)),
+            "a refused connection is a Connect error, got {error:?}"
         );
     }
 
-    #[test]
-    fn an_invalid_host_or_port_stops_startup_and_names_the_flag() {
-        let cases = [
-            ("--host", "localhost"),
-            ("--host", ""),
-            ("--port", "0"),
-            ("--port", "65536"),
-            ("--port", "four thousand"),
-        ];
-
-        for (flag, value) in cases {
-            let result = parse([flag, value]);
-            let error = result
-                .err()
-                .unwrap_or_else(|| panic!("{flag} {value} must be rejected"));
-            let message = error.to_string();
-            assert!(message.contains(flag), "{flag} {value}: {message}");
-        }
-    }
-
-    #[test]
-    fn the_server_is_private_by_default() {
-        let defaults = |id: &str| -> Vec<String> {
-            Args::command()
-                .get_arguments()
-                .find(|argument| argument.get_id() == id)
-                .unwrap_or_else(|| panic!("{id} is an argument"))
-                .get_default_values()
-                .iter()
-                .map(|value| value.to_string_lossy().into_owned())
-                .collect()
+    #[tokio::test]
+    async fn connect_records_every_migration_and_is_repeatable() {
+        let Some(url) = std::env::var("TEST_DATABASE_URL").ok() else {
+            eprintln!("skipped: TEST_DATABASE_URL is not set");
+            return;
         };
 
+        let pool = connect(&url, 2).await.expect("connect and migrate");
+        let applied: i64 = sqlx::query_scalar("select count(*) from _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("count the applied migrations");
         assert_eq!(
-            defaults("host"),
-            ["127.0.0.1"],
-            "without HOST the server must not accept network connections"
+            applied as usize,
+            MIGRATOR.iter().count(),
+            "every file in migrations/ is recorded as applied"
         );
-        assert_eq!(defaults("port"), ["4000"]);
+
+        connect(&url, 2)
+            .await
+            .expect("a second startup finds nothing to apply and succeeds");
     }
 }

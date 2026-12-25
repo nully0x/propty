@@ -1,16 +1,13 @@
-mod auth;
-mod invitations;
-mod workspaces;
+pub mod adapters;
+pub mod domain;
+pub mod ports;
+pub mod service;
 
-pub use auth::token_hash;
+pub use ports::inbound::{
+    Accept, Authenticated, Context, CreatedInvitation, IdentityUseCases, Invite, Login,
+    MembershipView, Register, SignedIn,
+};
+pub use service::IdentityService;
 
-use axum::Router;
-use propty_core::AppState;
-
-// Mounted at /api/v1/identity.
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .merge(auth::router())
-        .merge(workspaces::router())
-        .merge(invitations::router())
-}
+#[cfg(any(test, feature = "testing"))]
+pub mod in_memory;

@@ -4,6 +4,7 @@ use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use propty_core::AppError;
+use propty_identity::adapters::http::error_response;
 use rust_embed::RustEmbed;
 
 // build.rs sets PROPTY_UI_FOLDER.
@@ -94,7 +95,7 @@ fn asset(file: &str, data: Cow<'static, [u8]>) -> Response {
 
 // Same body as the API's 404s.
 fn route_not_found() -> Response {
-    AppError::NotFound("route".into()).into_response()
+    error_response(AppError::NotFound("route".into()))
 }
 
 #[cfg(test)]

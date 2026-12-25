@@ -1,121 +1,69 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { checkHealth, HEALTH_PATH, type Health } from './lib/health';
+  import { current, navigate } from './lib/router';
+  import { loadSession, session, signOut } from './lib/session.svelte';
+  import AcceptInvite from './pages/AcceptInvite.svelte';
+  import Home from './pages/Home.svelte';
+  import Login from './pages/Login.svelte';
+  import SignUp from './pages/SignUp.svelte';
 
-  type View = Health | { kind: 'checking' };
+  let route = $state(current());
+  let loadError = $state<string | null>(null);
 
-  let health: View = $state({ kind: 'checking' });
-
-  async function refresh() {
-    health = { kind: 'checking' };
-    health = await checkHealth();
+  function follow(event: MouseEvent) {
+    const link = (event.target as Element).closest('a[data-nav]');
+    if (!link) {
+      return;
+    }
+    event.preventDefault();
+    navigate(link.getAttribute('href') ?? '/');
   }
 
-  onMount(refresh);
+  onMount(() => {
+    window.addEventListener('navigated', () => {
+      route = current();
+    });
+    loadSession().catch(() => {
+      loadError = 'The server did not answer.';
+    });
+  });
+
+  async function leave() {
+    await signOut();
+    navigate('/login');
+  }
 </script>
 
-<main>
-  <h1>propty</h1>
-
-  <section class="card">
-    <h2>API status</h2>
-
-    {#if health.kind === 'checking'}
-      <p class="status tone-neutral"><span class="dot"></span>Checking…</p>
-    {:else if health.kind === 'healthy'}
-      <p class="status tone-ok"><span class="dot"></span>Healthy</p>
-    {:else if health.kind === 'unhealthy'}
-      <p class="status tone-warn"><span class="dot"></span>Unhealthy: {health.detail}</p>
+<header class="bar">
+  <a href="/" data-nav class="brand" onclick={follow}>propty</a>
+  <nav>
+    {#if session.user}
+      <span class="who">{session.user.email}</span>
+      <button onclick={leave}>Sign out</button>
     {:else}
-      <p class="status tone-bad"><span class="dot"></span>Unreachable ({health.cause})</p>
+      <a href="/login" data-nav onclick={follow}>Sign in</a>
+      <a href="/signup" data-nav onclick={follow}>Create a workspace</a>
     {/if}
+  </nav>
+</header>
 
-    <p class="route"><code>GET {HEALTH_PATH}</code></p>
-    <button onclick={refresh} disabled={health.kind === 'checking'}>Refresh</button>
-  </section>
+<main>
+  {#if loadError}
+    <p class="notice" role="alert">{loadError}</p>
+  {:else if !session.loaded}
+    <p class="hint">Loading…</p>
+  {:else if route.name === 'signup'}
+    <SignUp />
+  {:else if route.name === 'login'}
+    <Login next={route.next} />
+  {:else if route.name === 'accept'}
+    <AcceptInvite token={route.token} loggedIn={session.user !== null} />
+  {:else if !session.user}
+    <section class="card">
+      <h2>Welcome</h2>
+      <p class="hint"><a href="/login" data-nav onclick={follow}>Sign in</a> to see your workspaces.</p>
+    </section>
+  {:else}
+    <Home />
+  {/if}
 </main>
-
-<style>
-  main {
-    max-width: 32rem;
-    margin: 0 auto;
-    padding: var(--s-6) var(--s-4);
-  }
-
-  h1 {
-    font-size: 1.25rem;
-    letter-spacing: 0.02em;
-  }
-
-  .card {
-    margin-top: var(--s-4);
-    padding: var(--s-4);
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-  }
-
-  h2 {
-    font-size: 0.8rem;
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-  }
-
-  .status {
-    display: flex;
-    align-items: center;
-    gap: var(--s-2);
-    margin: var(--s-3) 0;
-    font-weight: 600;
-  }
-
-  .dot {
-    width: 0.55rem;
-    height: 0.55rem;
-    border-radius: 50%;
-    background: currentColor;
-  }
-
-  .tone-neutral {
-    color: var(--dim);
-  }
-
-  .tone-ok {
-    color: var(--green);
-  }
-
-  .tone-warn {
-    color: var(--amber);
-  }
-
-  .tone-bad {
-    color: var(--red);
-  }
-
-  .route {
-    margin: 0 0 var(--s-3);
-    color: var(--faint);
-  }
-
-  button {
-    font: inherit;
-    color: var(--ink);
-    background: var(--hover);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius);
-    padding: var(--s-2) var(--s-3);
-    cursor: pointer;
-    transition: background var(--ease);
-  }
-
-  button:hover:not(:disabled) {
-    background: var(--line);
-  }
-
-  button:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-</style>

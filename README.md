@@ -126,44 +126,28 @@ database of the server it tests.
 
 ## Layout
 
+Every domain crate has the same four parts: `domain`, `ports`, `service`,
+`adapters`. See [docs/architecture.md](docs/architecture.md).
+
 ```
-crates/core/       AppState, DbPool, AppError, extractors, migrations
-crates/identity/   auth, workspaces, memberships, invitations
-crates/server/     the binary: config, router, embedded UI
-crates/projects,ledger,assets,leasing/   reserved for later slices
-migrations/        SQLx migrations
+crates/core/       ids, types, AppError. No framework imports.
+crates/identity/   Slice 01: auth, workspaces, roles, scoped invitations
+crates/server/     the binary: config, state, pool and migrations, wiring, static assets
+crates/projects,ledger,assets,leasing/   reserved for Slices 02 to 06
+migrations/        SQLx migrations, one file per slice
 ui/                Svelte 5 + Vite; ui/dist is embedded
-docs/checkpoints/  what has been built at each step
+docs/              api.md, architecture.md, checkpoints/
 ```
 
-## Identity API
+## API
 
-Every route lives under `/api/v1/identity` and answers JSON.
+`GET /api/v1/health` answers `{"status":"ok"}`. Identity lives under
+`/api/v1/identity`: register, login, logout, me, and the invitation routes
+(create, list, revoke, accept). Sessions are bearer tokens or the
+`propty_session` cookie. [docs/api.md](docs/api.md) lists every endpoint with
+its request and response shapes, its errors, the invitation matrix, and a
+curl walkthrough.
 
-| Method | Path | Access | Result |
-| --- | --- | --- | --- |
-| POST | `auth/register` | open | 201, a session; 409 when the email is in use |
-| POST | `auth/login` | open | 200, a session; 401 on a wrong email or password |
-| GET | `auth/me` | session | the user |
-| POST | `auth/logout` | session | 204, revokes this session |
-| DELETE | `auth/sessions` | session | 204, revokes every session of the user |
-| GET | `workspaces` | session | the user's workspaces with the user's role |
-| POST | `workspaces` | session | 201; the creator becomes `developer`; 409 when the slug is in use |
-| GET | `workspaces/{id}/members` | member | the members |
-| GET | `workspaces/{id}/invitations` | developer | the pending invitations |
-| POST | `workspaces/{id}/invitations` | developer | 201 with the raw token, shown once; 409 for a member or a second pending invitation |
-| POST | `invitations/accept` | the invited user | 200, the workspace and the role |
-| DELETE | `invitations/{id}` | developer | 204, revokes it; 404 when it is no longer pending |
-
-A session is a 32-byte random token. Send it as `Authorization: Bearer
-<token>` or in the `propty_session` cookie that `register` and `login` set.
-The database stores only the SHA-256 of the token. A session lasts 7 days,
-and so does an invitation. Passwords are hashed with Argon2id.
-
-Roles are `developer`, `client`, `property_manager`, and `tenant`. Only a
-`developer` invites, revokes, and lists invitations. A user who is not a
-member of a workspace gets 404 `workspace not found` for every route under
-it; a member without the role gets 403.
 
 Handlers take the signed-in user as `CurrentUser` and the request body as
 `propty_core::extract::Json<T>`; a body that does not parse is a 400 in the
@@ -174,10 +158,11 @@ error contract, and a path argument that is not a UUID is a 404.
 - Every API error has the body `{"error":{"code":"...","message":"..."}}`
   and one status of 400, 401, 403, 404, 409, or 500. A 500 carries the fixed
   message `internal server error`; the cause goes to the log. Return
-  `AppError` from `propty_core` and the mapping is automatic.
+  `AppError` from `propty_core`; the HTTP adapter renders it.
 - An unmatched path under `/api` answers a JSON 404, never HTML. Every other
   unmatched path answers the app, except a missing `/assets/*` file, a
   trailing slash, and any path with a `.` or `..` segment, which answer 404.
 - A request body that does not parse is a 400 `bad_request` with the parser's
   message, and a path argument that is not a UUID is a 404 `route not found`.
-  Use `propty_core::extract::{Json, Path}` so this holds.
+  Use `Json`, `Path`, and `CurrentUser` from the HTTP adapter
+  (`adapters::http::extractors`) so this holds.

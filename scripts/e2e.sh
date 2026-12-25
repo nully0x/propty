@@ -100,90 +100,89 @@ authed() {
 }
 
 identity() {
-  echo "--- identity ---"
   local stamp="$(date +%s)" password='correct horse battery staple'
   local email="e2e-$stamp@example.com" other_email="e2e-other-$stamp@example.com"
-  local out code body token other_token workspace invitation invite_token
+  local api="$base/api/v1/identity"
+  local out code body token workspace invite_token invitation other_token tenant_token
 
-  out=$(curl -sS -X POST "$base/api/v1/identity/auth/register" -H 'content-type: application/json' \
-    -d "{\"email\":\"$email\",\"password\":\"$password\",\"full_name\":\"E2E User\"}" -w '\n%{http_code}')
-  token=$(json_field "$(head -n -1 <<<"$out")" token)
-  if [ "$(tail -1 <<<"$out")" != "201" ] || [ -z "$token" ]; then
-    echo "FAIL register: $out"; failures=$((failures + 1)); return
-  fi
-  echo "ok   POST /api/v1/identity/auth/register -> 201"
-
-  out=$(authed GET /api/v1/identity/auth/me "$token")
+  out=$(curl -sS -X POST "$api/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$email\",\"password\":\"$password\",\"full_name\":\"E2E Dev\",\"workspace_name\":\"E2E Homes\",\"starting_role\":\"developer\"}" -w '\n%{http_code}')
   code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  token=$(json_field "$body" token); workspace=$(json_field "$(head -c 2000 <<<"$body" | grep -oE '"memberships":\[.*' | head -1)" workspace_id)
+  if [ "$code" != "201" ] || [ -z "$token" ] || [ -z "$workspace" ]; then
+    echo "FAIL register ($code): $body"; failures=$((failures + 1)); return
+  fi
+  echo "ok   POST /api/v1/identity/register -> 201 with a workspace"
+
+  out=$(authed GET "$api/me" "$token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
   if [ "$code" != "200" ] || [[ "$body" != *"\"email\":\"$email\""* ]]; then
     echo "FAIL me: $code $body"; failures=$((failures + 1))
   else
-    echo "ok   GET /api/v1/identity/auth/me -> 200 $email"
+    echo "ok   GET /api/v1/identity/me -> 200"
   fi
 
-  out=$(curl -sS -X POST "$base/api/v1/identity/auth/login" -H 'content-type: application/json' \
-    -d "{\"email\":\"$email\",\"password\":\"wrong\"}" -w '\n%{http_code}')
-  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  if [ "$code" != "401" ] || [[ "$body" != *'"code":"unauthorized"'* ]]; then
-    echo "FAIL login with a wrong password: $code $body"; failures=$((failures + 1))
+  out=$(curl -sS -X POST "$api/login" -H 'content-type: application/json' -d "{\"email\":\"$email\",\"password\":\"wrong\"}" -w '\n%{http_code}')
+  if [ "$(tail -1 <<<"$out")" != "401" ] || [[ "$(head -n -1 <<<"$out")" != *'"code":"unauthorized"'* ]]; then
+    echo "FAIL login with a wrong password: $out"; failures=$((failures + 1))
   else
-    echo "ok   POST /api/v1/identity/auth/login (wrong password) -> 401"
+    echo "ok   POST /api/v1/identity/login (wrong password) -> 401"
   fi
 
-  out=$(authed POST /api/v1/identity/workspaces "$token" "{\"name\":\"E2E\",\"slug\":\"e2e-$stamp\"}")
-  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  workspace=$(json_field "$body" id)
-  if [ "$code" != "201" ] || [ -z "$workspace" ]; then
-    echo "FAIL create workspace: $code $body"; failures=$((failures + 1)); return
-  fi
-  echo "ok   POST /api/v1/identity/workspaces -> 201"
-
-  out=$(authed POST "/api/v1/identity/workspaces/$workspace/invitations" "$token" \
-    "{\"email\":\"$other_email\",\"role\":\"client\"}")
+  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"$other_email\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
   code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
   invite_token=$(json_field "$body" token); invitation=$(json_field "$body" id)
-  if [ "$code" != "201" ] || [ -z "$invite_token" ]; then
+  if [ "$code" != "201" ] || [ -z "$invite_token" ] || [[ "$body" == *token_hash* ]]; then
     echo "FAIL invite: $code $body"; failures=$((failures + 1)); return
   fi
-  echo "ok   POST /api/v1/identity/workspaces/$workspace/invitations -> 201"
+  echo "ok   POST /workspaces/$workspace/invitations -> 201 with the raw token"
 
-  out=$(curl -sS -X POST "$base/api/v1/identity/auth/register" -H 'content-type: application/json' \
-    -d "{\"email\":\"$other_email\",\"password\":\"$password\",\"full_name\":\"E2E Other\"}")
+  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"t-$stamp@example.com\",\"role\":\"tenant\",\"scope_type\":\"workspace\"}")
+  if [ "$(tail -1 <<<"$out")" != "403" ]; then
+    echo "FAIL a developer may not invite a tenant: $out"; failures=$((failures + 1))
+  else
+    echo "ok   a developer invites a tenant -> 403"
+  fi
+
+  out=$(curl -sS -X POST "$api/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$other_email\",\"password\":\"$password\",\"full_name\":\"E2E Other\",\"workspace_name\":\"Other Homes\",\"starting_role\":\"client\"}")
   other_token=$(json_field "$out" token)
-  out=$(authed POST /api/v1/identity/invitations/accept "$other_token" "{\"token\":\"$invite_token\"}")
+  if [ -z "$other_token" ]; then
+    echo "FAIL the second register: $out"; failures=$((failures + 1)); return
+  fi
+  out=$(authed POST "$api/invitations/accept" "$other_token" "{\"token\":\"$invite_token\"}")
   code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  if [ "$code" != "200" ] || [[ "$body" != *"\"role\":\"client\""* ]]; then
-    echo "FAIL accept: $code $body"; failures=$((failures + 1))
+  if [ "$code" != "200" ] || [[ "$body" != *'"role":"client"'* ]]; then
+    echo "FAIL accept with the invited user's session: $code $body"; failures=$((failures + 1))
   else
-    echo "ok   POST /api/v1/identity/invitations/accept -> 200 client"
+    echo "ok   POST /invitations/accept (existing account, own session) -> 200"
   fi
 
-  out=$(authed GET "/api/v1/identity/workspaces/$workspace/members" "$token")
-  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  if [ "$code" != "200" ] || [[ "$body" != *"$other_email"* ]]; then
-    echo "FAIL members: $code $body"; failures=$((failures + 1))
-  else
-    echo "ok   GET /api/v1/identity/workspaces/$workspace/members -> 200"
-  fi
-
-  out=$(authed POST "/api/v1/identity/workspaces/$workspace/invitations" "$other_token" \
-    "{\"email\":\"nobody-$stamp@example.com\",\"role\":\"client\"}")
-  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  if [ "$code" != "403" ] || [[ "$body" != *'"code":"forbidden"'* ]]; then
-    echo "FAIL a client must not invite: $code $body"; failures=$((failures + 1))
-  else
-    echo "ok   a client invites -> 403"
-  fi
-
-  out=$(authed DELETE "/api/v1/identity/invitations/$invitation" "$token")
+  out=$(curl -sS -X POST "$api/invitations/accept" -H 'content-type: application/json' -d "{\"token\":\"$invite_token\"}")
   if [ "$(tail -1 <<<"$out")" != "404" ]; then
-    echo "FAIL revoking an accepted invitation: $out"; failures=$((failures + 1))
+    echo "FAIL a used token must be refused: $out"; failures=$((failures + 1))
   else
-    echo "ok   DELETE an accepted invitation -> 404"
+    echo "ok   a used token -> 404"
   fi
 
-  out=$(authed POST /api/v1/identity/auth/logout "$other_token")
-  out=$(authed GET /api/v1/identity/auth/me "$other_token")
+  out=$(authed GET "$api/workspaces/$workspace/invitations" "$token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != \[* ]]; then
+    echo "FAIL list invitations: $code $body"; failures=$((failures + 1))
+  else
+    echo "ok   GET /workspaces/$workspace/invitations -> 200"
+  fi
+
+  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"z-$stamp@example.com\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
+  invitation=$(json_field "$(head -n -1 <<<"$out")" id)
+  out=$(authed POST "$api/workspaces/$workspace/invitations/$invitation/revoke" "$token")
+  out=$(authed POST "$api/workspaces/$workspace/invitations/$invitation/revoke" "$token")
+  if [ "$(tail -1 <<<"$out")" != "404" ]; then
+    echo "FAIL revoking twice: $out"; failures=$((failures + 1))
+  else
+    echo "ok   revoke then revoke again -> 404"
+  fi
+
+  out=$(authed POST "$api/logout" "$other_token")
+  out=$(authed GET "$api/me" "$other_token")
   if [ "$(tail -1 <<<"$out")" != "401" ]; then
     echo "FAIL a logged-out session must be dead: $out"; failures=$((failures + 1))
   else

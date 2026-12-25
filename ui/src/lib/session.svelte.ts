@@ -1,0 +1,34 @@
+import { ApiError, api, type Membership, type Session, type UserProfile } from './api';
+
+export const session = $state<{
+  user: UserProfile | null;
+  memberships: Membership[];
+  loaded: boolean;
+}>({ user: null, memberships: [], loaded: false });
+
+export async function loadSession(): Promise<void> {
+  try {
+    const context = await api.me();
+    session.user = context.user;
+    session.memberships = context.memberships;
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401) {
+      throw error;
+    }
+    session.user = null;
+    session.memberships = [];
+  } finally {
+    session.loaded = true;
+  }
+}
+
+export function signedIn(signed: Session): void {
+  session.user = signed.user;
+  session.memberships = signed.memberships;
+}
+
+export async function signOut(): Promise<void> {
+  await api.logout();
+  session.user = null;
+  session.memberships = [];
+}

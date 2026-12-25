@@ -1,141 +1,129 @@
-# Checkpoint 01: Identity API
+# Checkpoint 01: Identity
 
-Date: 2026-12-23.
-Branch: `feat/identity-api`, from `main` at `5c4fcdb`.
-Plan: API first; the UI is not touched.
+Date: 2026-12-25.
+Branch: `feat/slice-01-identity`, from `main` at `2bf26f0`.
+Spec: the Slice 01 handoff (hexagonal architecture, invitation matrix,
+scoped invitations). The architecture is in [../architecture.md](../architecture.md)
+and the endpoints in [../api.md](../api.md).
 
 ## What exists
 
 ```
-migrations/0001_identity.sql        users, workspaces, memberships, invitations, sessions
-crates/identity/src/lib.rs          router(): auth, workspaces, invitations under /api/v1/identity
-crates/identity/src/auth.rs         register, login, me, logout, revoke-all; CurrentUser; hashing, tokens
-crates/identity/src/workspaces.rs   create, list, members; Role; the member and developer checks
-crates/identity/src/invitations.rs  create, list, accept, revoke
-crates/identity/tests/api.rs        the seam tests, one per decision table
-crates/core/src/extract.rs          Json<T> and Path<T> whose rejections keep the error contract
-scripts/e2e.sh                      an identity flow after the routing checks
+crates/core/src/            ids.rs, types.rs (Role, ScopeType, Currency, Money), error.rs. No framework.
+crates/identity/src/
+  domain/                   user, workspace (Scope, Membership), invitation (matrix), session
+  ports/                    inbound.rs (IdentityUseCases), outbound.rs (repositories, hasher, tokens, transaction)
+  service/                  identity_service.rs
+  adapters/crypto/          hasher.rs (Argon2id), token.rs (32-byte tokens, SHA-256, slug suffix)
+  adapters/postgres/        mod.rs (transactor), user_repo, workspace_repo, invitation_repo, session_repo
+  adapters/http/            routes, handlers, dto, extractors
+  in_memory.rs              the store behind the fast tests (feature "testing")
+crates/server/src/          config.rs, state.rs, static_assets.rs, main.rs (pool, migrations, wiring)
+migrations/0001_identity_init.sql
+ui/src/                     sign up, sign in, accept invite, workspace home with the invite panel
+docs/                       architecture.md, api.md
 ```
-
-New dependencies: argon2 0.6, axum-extra 0.12 (cookie, with-rejection),
-base64 0.22, chrono 0.4, rand 0.10, sha2 0.11, uuid 1. sqlx gained the
-`uuid` and `chrono` features.
 
 ## Schema
 
 | Table | Keys and rules |
 | --- | --- |
-| `users` | `id` pk; `email` unique; `password_hash`; `full_name`; `created_at`, `updated_at` |
-| `workspaces` | `id` pk; `slug` unique; `created_by` → users; timestamps |
-| `memberships` | pk (`workspace_id`, `user_id`); `role`; cascades on delete |
-| `invitations` | `id` pk; `token_hash` unique; `status`; one pending row per (`workspace_id`, `email`) |
-| `sessions` | `id` pk; `token_hash` unique; `expires_at`; `revoked_at`; index on `user_id` |
+| `users` | `id` pk, `email` unique, `password_hash`, `full_name`, timestamps |
+| `workspaces` | `id` pk, `slug` unique, `created_by` → users, timestamps |
+| `memberships` | `id` pk, role, scope type, nullable scope id, nullable inviter; unique over (workspace, user, role, scope type, scope id) with `NULLS NOT DISTINCT` |
+| `invitations` | `id` pk, `token_hash` unique, role, scope, inviter, status, `expires_at`; one pending row per (workspace, email, role, scope) |
+| `sessions` | `id` pk, `user_id`, `token_hash` unique, `expires_at`; deleted on logout |
 
-`membership_role` and `invitation_status` are Postgres enum types. A trigger
-maintains `updated_at` on `users` and `workspaces`.
+`membership_role`, `scope_type`, and `invitation_status` are Postgres enum
+types. A trigger maintains `updated_at`.
 
 ## Contracts
 
 ### Endpoints
 
-| Method | Path under `/api/v1/identity` | Access | Result |
-| --- | --- | --- | --- |
-| POST | `auth/register` | open | 201 + session; 409 `email already in use` |
-| POST | `auth/login` | open | 200 + session; 401 `invalid email or password` |
-| GET | `auth/me` | session | 200 user |
-| POST | `auth/logout` | session | 204 |
-| DELETE | `auth/sessions` | session | 204 |
-| GET | `workspaces` | session | 200, each with the caller's role |
-| POST | `workspaces` | session | 201; 409 `slug already in use` |
-| GET | `workspaces/{id}/members` | member | 200 |
-| GET | `workspaces/{id}/invitations` | developer | 200, pending |
-| POST | `workspaces/{id}/invitations` | developer | 201 + raw token; 409 `already a member` or `invitation already pending` |
-| POST | `invitations/accept` | invited user | 200; 403 other email; 404 unknown, expired, revoked, used; 409 already a member |
-| DELETE | `invitations/{id}` | developer | 204; 404 when not pending |
+See [../api.md](../api.md) for every status and body. In one line each:
+register creates the account, a workspace, the creator's membership, and a
+session; login; logout deletes the session; me returns the profile and the
+memberships; invitations are created, listed, and revoked by role; accept
+creates the account when the email is new and needs that user's session when
+it is not.
 
-### Sessions
+### The invitation matrix
 
-- The token is 32 random bytes in base64url, 43 characters. The database
-  stores its SHA-256, never the token.
-- A request carries it as `Authorization: Bearer <token>` or in the
-  `propty_session` cookie. `register` and `login` set the cookie with
-  `HttpOnly`, `SameSite=Lax`, `Path=/`, and a 7 day `Max-Age`.
-- A session is valid for 7 days, until it is revoked, or until it is logged
-  out. A missing, malformed, unknown, revoked, or expired token is 401
-  `authentication required`, on every protected route, with no difference
-  between the cases.
-- Logout and revoke-all answer 204 and clear the cookie.
-
-### Passwords
-
-Argon2id, 19 MiB, 2 iterations, 1 lane, from the OWASP recommendations.
-Length 8 to 256 characters. Hashing runs off the async runtime. A login for
-an unknown email verifies against a decoy hash, so it costs the same as a
-wrong password.
-
-### Roles
-
-| Route | developer | client | property_manager | tenant | non-member |
-| --- | --- | --- | --- | --- | --- |
-| `GET …/members` | 200 | 200 | 200 | 200 | 404 |
-| `GET …/invitations` | 200 | 403 | 403 | 403 | 404 |
-| `POST …/invitations` | 201 | 403 | 403 | 403 | 404 |
-| `DELETE /invitations/{id}` | 204 | 403 | 403 | 403 | 404 |
-
-The creator of a workspace becomes a `developer`. A non-member gets 404
-`workspace not found`, which hides the workspace.
-
-### Validation
-
-| Field | Rule | Message names |
+| Caller | May invite | Scope |
 | --- | --- | --- |
-| `email` | trimmed, lowercased, 3 to 254 characters, `local@domain.tld`, no whitespace | `email` |
-| `password` | 8 to 256 characters | `password` |
-| `full_name` | trimmed, 1 to 100 characters | `full_name` |
-| workspace `name` | trimmed, 1 to 100 characters | `name` |
-| workspace `slug` | 3 to 32 characters, `a-z0-9` groups joined by single hyphens | `slug` |
+| developer | client | workspace |
+| client | developer | workspace |
+| client | property_manager | workspace or property |
+| client | tenant | property only |
+| property_manager | tenant | property only |
+| tenant | nobody | |
 
-A body that does not parse, or that lacks a field, is 400 `bad_request` with
-the parser's message. A path argument that is not a UUID is 404 `route not
-found`.
+A property-scoped membership covers only its own property. Errors: a
+non-member gets 404 `workspace not found`, a role the caller may not invite
+gets 403, a scope the role may not use gets 400.
 
-## Verification on 2026-12-23
+### Sessions and secrets
 
-- `just verify`: fmt and clippy clean with `-D warnings`; 45 Rust tests pass
-  (`propty-core` 5, `propty-identity` 7 unit and 8 seam, `propty-server` 25);
-  `svelte-check` clean; vitest 8.
-- Every test was written before its implementation. Red: 7 unit tests and 8
-  seam tests failed against stubs and an empty router.
-- The seam tests run through the router, the extractors, and a fresh database
-  per test, created and migrated by `#[sqlx::test]` on the compose server.
-- `just e2e` against a running server: 27 checks pass, twice in a row. The
-  identity flow covers register, me, a wrong password, a workspace, an
-  invitation, an accept, the member list, a client refused, a used invitation,
-  and logout.
-- Server startup applied migration 1 to the compose database.
+A 32-byte random token, base64url; the database stores its SHA-256. Sent as
+a bearer header or the `propty_session` cookie (`HttpOnly`, `SameSite=Lax`,
+`Secure` when `COOKIE_SECURE` is set). Sessions and invitations last 7 days.
+Passwords use Argon2id (19 MiB, 2 iterations, 1 lane), hashed off the async
+runtime. A login for an unknown email runs a decoy hash.
+
+### Accept rules
+
+| Situation | Result |
+| --- | --- |
+| new email, with password and full name | 200: account, membership, session, in one transaction |
+| new email without them | 400 |
+| existing email, that user's session | 200 |
+| existing email, no session | 401 |
+| existing email, another user's session | 403 |
+| token unknown, expired, revoked, or used | 404 |
+| the role is already held in that scope | 409 |
+
+### Revoke rules
+
+The inviter or the workspace creator may revoke; anyone else gets 403, and a
+non-member gets 404. Only a pending invitation can be revoked; a second call
+gets 404.
+
+## Verification on 2026-12-25
+
+Without a database: `propty-core` 7 tests, `propty-identity` 27 unit, 8 HTTP
+seam, and 3 architecture tests, `propty-server` 26 tests, 12 UI tests;
+clippy with `-D warnings` and `svelte-check` are clean. Every test was
+written before its implementation and failed first.
+
+Not yet run, because the local stack was down (`POSTGRES_PASSWORD` missing
+from `.env`): the 7 Postgres adapter tests, `just verify` as a whole, and
+`just e2e` against the running binary. The Postgres adapter compiled against
+the migration; the earlier revision of this adapter passed the same kinds of
+tests before the restructure.
 
 ## Decisions
 
 | Decision | Reason |
 | --- | --- |
-| `Json<T>` and `Path<T>` are wrapper structs in `propty-core` | A type alias of `WithRejection` cannot be destructured as `Json(x)`, and the wrappers also serve as responses |
-| `AppError::InvalidCredentials` was added | Login needs a 401 with its own message; the code stays `unauthorized` |
-| SQL strings are literals | sqlx 0.9 rejects SQL built with `format!`, even from a constant |
-| `just test` runs with `--no-fail-fast` | One failing crate must not hide another |
-| The sqlx harness creates a database per test | The dev database is never touched, and tests cannot affect each other |
-| Every e2e run registers `e2e-<timestamp>@example.com` users | The API has no account deletion; the rows stay in the target database |
-| A used invitation cannot be revoked (404) | Only a pending invitation has an effect to undo |
+| One `Transaction` object carries all four repositories | A workflow that returns early rolls back every write it made; accept stays atomic while the service stays free of SQL |
+| `AppError` lives in `core` with its status table; the HTTP adapter renders it through a `Rejection` wrapper | axum needs `IntoResponse` on rejections, and `core` may not import axum |
+| Accept for an existing email requires that user's session | A public accept that issues a session for an existing account would let anyone with a token take the account over; this deviates from the handoff on purpose |
+| The slug is the workspace name plus four random characters from the token generator | The generator owns the alphabet, so a different generator cannot collide |
+| Enums cross the Postgres adapter as text | `core` stays free of sqlx derives |
+| The in-memory store sits behind a `testing` feature | The HTTP seam tests run with no database |
+| Listing invitations needs a role that may invite | A tenant has nothing to see there |
 
 ## Not built yet
 
-- The `Secure` cookie flag. It needs a production setting behind TLS.
-- Email delivery. The inviter receives the raw token in the response.
-- Removing a member, changing a role, password reset, token rotation, and
-  rate limiting on `login`.
-- Account deletion. `workspaces.created_by` has no cascade on purpose.
-- Any UI for these routes.
+- Property scope points at an id that no table holds yet; Slices 05 and 06
+  add the table and the existence check.
+- Email or message delivery; the inviter copies the link.
+- Password reset, OAuth, SSO, rate limiting on login, token rotation.
+- Removing a member or changing a role.
+- The session cookie's `Secure` flag is a switch, not derived from the request.
 
 ## Next step
 
-Connect the UI to these routes, or start Slice 02 (projects) on top of the
-workspace and role model.
+Restore `.env`, run `just verify` and `just e2e`, then Slice 02 (projects)
+with the same four-part layout.

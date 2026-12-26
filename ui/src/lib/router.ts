@@ -2,12 +2,15 @@ export type Route =
   | { name: 'home' }
   | { name: 'signup' }
   | { name: 'login'; next: string | null }
-  | { name: 'accept'; token: string | null };
+  | { name: 'accept'; token: string | null }
+  | { name: 'account' };
 
 export function resolve(pathname: string, search: string): Route {
   switch (pathname) {
     case '/signup':
       return { name: 'signup' };
+    case '/account':
+      return { name: 'account' };
     case '/login':
       return { name: 'login', next: new URLSearchParams(search).get('next') };
     case '/accept':

@@ -4,8 +4,18 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#121417" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f4" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f1615" />
     <title>propty</title>
+    <script>
+      // Applies a saved theme choice before the app loads, so the page never flashes.
+      try {
+        var theme = localStorage.getItem('propty-theme');
+        if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+      } catch (error) {
+        // Storage is unavailable; the system setting stays in use.
+      }
+    </script>
   </head>
   <body>
     <div id="app"></div>

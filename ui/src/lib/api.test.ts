@@ -62,6 +62,34 @@ describe('api client', () => {
     expect(call.init.credentials).toBe('same-origin');
   });
 
+  it('loads the session from /me with a GET', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, session, capture);
+
+    const context = await api.me();
+
+    expect(context.user.email).toBe('ada@example.com');
+    expect(capture.calls[0].url).toBe('/api/v1/identity/me');
+    expect(capture.calls[0].init.method).toBe('GET');
+  });
+
+  it('accepts an invitation with the wire names and nothing else', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, session, capture);
+
+    await api.accept({ token: 'tok', password: 'correct horse battery staple', fullName: 'Ada' });
+
+    expect(capture.calls[0].url).toBe('/api/v1/identity/invitations/accept');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({
+      token: 'tok',
+      password: 'correct horse battery staple',
+      full_name: 'Ada',
+    });
+
+    await api.accept({ token: 'tok' });
+    expect(JSON.parse(String(capture.calls[1].init.body))).toEqual({ token: 'tok' });
+  });
+
   it('turns the error contract into an ApiError', async () => {
     transport(403, { error: { code: 'forbidden', message: 'forbidden' } }, { calls: [] });
 

@@ -4,14 +4,15 @@
   interface Props {
     label: string;
     error?: string;
-    children: Snippet;
+    children: Snippet<[string]>;
   }
 
   let { label, error, children }: Props = $props();
+  const id = $props.id();
 </script>
 
 <div class="field">
-  <span class="label">{label}</span>
-  {children}
+  <label for={id}>{label}</label>
+  {@render children(id)}
   {#if error}<span class="error">{error}</span>{/if}
 </div>

@@ -25,7 +25,7 @@
       signedIn(await api.accept({ token: token ?? '', ...payload }));
       navigate('/');
     } catch (caught) {
-      error = caught instanceof ApiError ? caught.message : 'Accepting the invitation failed.';
+      error = caught instanceof ApiError ? caught.message : 'The invitation was not accepted.';
     } finally {
       busy = false;
     }
@@ -39,25 +39,38 @@
   }
 </script>
 
-<section class="card">
-  <h2>Accept your invitation</h2>
+<section class="card auth-card">
+  <h1>Accept your invitation</h1>
   <Notice message={error} />
   {#if !token}
-    <p class="hint">This link has no token. Ask the person who invited you for the full link.</p>
+    <p class="muted">This link has no invitation. Ask the person who invited you for the full link.</p>
   {:else if loggedIn}
-    <p class="hint">You are signed in. Accepting adds the role to your account.</p>
-    <Button onclick={() => accept({})} disabled={busy}>{busy ? 'Accepting…' : 'Accept invitation'}</Button>
+    <p class="muted">Accepting adds the role to your account.</p>
+    <div>
+      <Button variant="primary" block onclick={() => accept({})} disabled={busy}>
+        {busy ? 'Accepting' : 'Accept invitation'}
+      </Button>
+    </div>
   {:else}
-    <p class="hint">If the invitation is for a new email, this creates your account.</p>
+    <p class="muted">If the invitation is for a new email, this creates your account.</p>
     <form onsubmit={submit}>
       <Field label="Full name">
-        <input bind:value={fullName} autocomplete="name" required />
+        {#snippet children(id)}
+          <input {id} bind:value={fullName} autocomplete="name" required />
+        {/snippet}
       </Field>
       <Field label="Password (8 or more characters)">
-        <input type="password" bind:value={password} autocomplete="new-password" minlength="8" required />
+        {#snippet children(id)}
+          <input {id} type="password" bind:value={password} autocomplete="new-password" minlength={8} required />
+        {/snippet}
       </Field>
-      <Button type="submit" disabled={busy}>{busy ? 'Accepting…' : 'Create account and join'}</Button>
+      <Button type="submit" variant="primary" block disabled={busy}>
+        {busy ? 'Accepting' : 'Accept invitation'}
+      </Button>
     </form>
-    <p class="hint">Already have an account for that email? <a href="/login{token ? `?next=/accept?token=${encodeURIComponent(token)}` : ''}" data-nav>Sign in</a> first.</p>
+    <p class="muted">
+      Already have an account for that email?
+      <a href="/login{token ? `?next=/accept?token=${encodeURIComponent(token)}` : ''}" data-nav>Sign in</a> first.
+    </p>
   {/if}
 </section>

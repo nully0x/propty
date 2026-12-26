@@ -32,17 +32,24 @@
   }
 </script>
 
-<section class="card">
-  <h2>Sign in</h2>
+<section class="card auth-card">
+  <h1>Sign in</h1>
+  <p class="muted">Enter your email and password.</p>
   <Notice message={error} />
   <form onsubmit={submit}>
     <Field label="Email">
-      <input type="email" bind:value={email} autocomplete="email" required />
+      {#snippet children(id)}
+        <input {id} type="email" bind:value={email} autocomplete="email" required />
+      {/snippet}
     </Field>
     <Field label="Password">
-      <input type="password" bind:value={password} autocomplete="current-password" required />
+      {#snippet children(id)}
+        <input {id} type="password" bind:value={password} autocomplete="current-password" required />
+      {/snippet}
     </Field>
-    <Button type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</Button>
+    <Button type="submit" variant="primary" block disabled={busy}>
+      {busy ? 'Signing in' : 'Sign in'}
+    </Button>
   </form>
-  <p class="hint">New here? <a href="/signup" data-nav>Create a workspace</a>.</p>
+  <p class="muted">Don't have an account? <a href="/signup" data-nav>Sign up</a></p>
 </section>

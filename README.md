@@ -138,7 +138,7 @@ crates/server/     the binary: config, state, pool and migrations, wiring, stati
 crates/projects,ledger,assets,leasing/   reserved for Slices 02 to 06
 migrations/        SQLx migrations, one file per slice
 ui/                Svelte 5 + Vite; ui/dist is embedded
-docs/              api.md, architecture.md, checkpoints/
+docs/              api.md, architecture.md, ui.md, checkpoints/
 ```
 
 ## API

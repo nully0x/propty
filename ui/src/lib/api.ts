@@ -211,7 +211,7 @@ export const api = {
   },
 
   me(): Promise<Context> {
-    return request('GET', send('GET'), parseContext);
+    return request('/me', send('GET'), parseContext);
   },
 
   invite(
@@ -237,6 +237,13 @@ export const api = {
   },
 
   accept(input: { token: string; password?: string; fullName?: string }): Promise<Session> {
-    return request('/invitations/accept', send('POST', input), parseSession);
+    const payload: Record<string, unknown> = { token: input.token };
+    if (input.password !== undefined) {
+      payload.password = input.password;
+    }
+    if (input.fullName !== undefined) {
+      payload.full_name = input.fullName;
+    }
+    return request('/invitations/accept', send('POST', payload), parseSession);
   },
 };

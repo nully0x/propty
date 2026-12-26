@@ -1,14 +1,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { ApiError } from './lib/api';
+  import Mark from './lib/ui/Mark.svelte';
+  import Button from './lib/ui/Button.svelte';
   import { current, navigate } from './lib/router';
   import { loadSession, session, signOut } from './lib/session.svelte';
   import AcceptInvite from './pages/AcceptInvite.svelte';
+  import Account from './pages/Account.svelte';
   import Home from './pages/Home.svelte';
   import Login from './pages/Login.svelte';
   import SignUp from './pages/SignUp.svelte';
 
   let route = $state(current());
   let loadError = $state<string | null>(null);
+
+  const auth = $derived(
+    route.name === 'signup' || route.name === 'login' || route.name === 'accept',
+  );
 
   function follow(event: MouseEvent) {
     const link = (event.target as Element).closest('a[data-nav]');
@@ -19,39 +27,53 @@
     navigate(link.getAttribute('href') ?? '/');
   }
 
-  onMount(() => {
-    window.addEventListener('navigated', () => {
-      route = current();
-    });
-    loadSession().catch(() => {
-      loadError = 'The server did not answer.';
-    });
-  });
+  async function load() {
+    loadError = null;
+    try {
+      await loadSession();
+    } catch (error) {
+      loadError = error instanceof ApiError && error.status !== 0
+        ? error.message
+        : 'The server did not answer.';
+    }
+  }
 
   async function leave() {
     await signOut();
     navigate('/login');
   }
+
+  onMount(() => {
+    window.addEventListener('navigated', () => {
+      route = current();
+    });
+    load();
+  });
 </script>
 
 <header class="bar">
-  <a href="/" data-nav class="brand" onclick={follow}>propty</a>
+  <a href="/" data-nav class="brand" onclick={follow}><Mark />propty</a>
   <nav>
     {#if session.user}
+      <a href="/" data-nav onclick={follow}>Home</a>
+      <a href="/account" data-nav onclick={follow}>Account</a>
       <span class="who">{session.user.email}</span>
-      <button onclick={leave}>Sign out</button>
+      <Button size="small" onclick={leave}>Sign out</Button>
     {:else}
       <a href="/login" data-nav onclick={follow}>Sign in</a>
-      <a href="/signup" data-nav onclick={follow}>Create a workspace</a>
+      <Button size="small" variant="primary" onclick={() => navigate('/signup')}>Sign up</Button>
     {/if}
   </nav>
 </header>
 
-<main>
+<main class={['', auth && 'auth', route.name === 'account' && 'narrow']}>
   {#if loadError}
-    <p class="notice" role="alert">{loadError}</p>
+    <p class="alert alert-error" role="alert">
+      {loadError}
+      <Button size="small" onclick={load}>Try again</Button>
+    </p>
   {:else if !session.loaded}
-    <p class="hint">Loading…</p>
+    <p class="muted">Loading your account</p>
   {:else if route.name === 'signup'}
     <SignUp />
   {:else if route.name === 'login'}
@@ -60,9 +82,15 @@
     <AcceptInvite token={route.token} loggedIn={session.user !== null} />
   {:else if !session.user}
     <section class="card">
-      <h2>Welcome</h2>
-      <p class="hint"><a href="/login" data-nav onclick={follow}>Sign in</a> to see your workspaces.</p>
+      <h1>Welcome</h1>
+      <p class="muted">Sign in to see your workspaces, or create an account to start one.</p>
+      <div class="stack">
+        <a href="/login" data-nav onclick={follow}>Sign in</a>
+        <a href="/signup" data-nav onclick={follow}>Sign up</a>
+      </div>
     </section>
+  {:else if route.name === 'account'}
+    <Account />
   {:else}
     <Home />
   {/if}

@@ -60,6 +60,7 @@ expect GET /../../Cargo.toml 404 'application/json' "$not_found"
 expect POST /settings 405
 
 expect GET /settings/profile 200 'text/html' 'id="app"'
+expect GET /account 200 'text/html' 'id="app"'
 entry=$(curl -sS "$base/")
 for ref in $(grep -oE '(src|href)="/[^"]*"' <<<"$entry" | cut -d'"' -f2); do
   case "$ref" in
@@ -92,10 +93,10 @@ json_field() {
   { grep -oE "\"$2\":\"[^\"]*\"" <<<"$1" || true; } | head -1 | cut -d'"' -f4
 }
 
-# authed METHOD PATH TOKEN [JSON] -> body, then the status code on the last line
+# authed METHOD URL TOKEN [JSON] -> body, then the status code on the last line
 authed() {
-  local method="$1" path="$2" token="$3" data="${4:-}"
-  { curl -sS -X "$method" "$base$path" -H "authorization: Bearer $token" \
+  local method="$1" url="$2" token="$3" data="${4:-}"
+  { curl -sS -X "$method" "$url" -H "authorization: Bearer $token" \
     -H 'content-type: application/json' ${data:+-d "$data"} -w '\n%{http_code}' || true; }
 }
 
@@ -137,6 +138,13 @@ identity() {
   echo "ok   POST /workspaces/$workspace/invitations -> 201 with the raw token"
 
   out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"t-$stamp@example.com\",\"role\":\"tenant\",\"scope_type\":\"workspace\"}")
+  if [ "$(tail -1 <<<"$out")" != "400" ]; then
+    echo "FAIL a tenant needs a property scope: $out"; failures=$((failures + 1))
+  else
+    echo "ok   a tenant at workspace scope -> 400"
+  fi
+
+  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"t-$stamp@example.com\",\"role\":\"tenant\",\"scope_type\":\"property\",\"scope_id\":\"11111111-2222-4333-8444-555555555555\"}")
   if [ "$(tail -1 <<<"$out")" != "403" ]; then
     echo "FAIL a developer may not invite a tenant: $out"; failures=$((failures + 1))
   else
@@ -157,7 +165,7 @@ identity() {
     echo "ok   POST /invitations/accept (existing account, own session) -> 200"
   fi
 
-  out=$(curl -sS -X POST "$api/invitations/accept" -H 'content-type: application/json' -d "{\"token\":\"$invite_token\"}")
+  out=$(curl -sS -X POST "$api/invitations/accept" -H 'content-type: application/json' -d "{\"token\":\"$invite_token\"}" -w '\n%{http_code}')
   if [ "$(tail -1 <<<"$out")" != "404" ]; then
     echo "FAIL a used token must be refused: $out"; failures=$((failures + 1))
   else

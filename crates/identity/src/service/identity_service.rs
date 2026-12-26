@@ -274,10 +274,7 @@ impl IdentityUseCases for IdentityService {
         if roles.is_empty() {
             return Err(AppError::NotFound("workspace".into()));
         }
-        if roles
-            .iter()
-            .all(|role| allowed_scopes(*role, Role::Client).is_none())
-        {
+        if roles.iter().all(|role| !may_invite(*role)) {
             return Err(AppError::Forbidden);
         }
         let pending = tx.pending_invitations(workspace).await?;
@@ -1249,6 +1246,24 @@ mod tests {
             .expect("the developer lists");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].email, "new@example.com");
+
+        for (email, role) in [
+            ("client@example.com", Role::Client),
+            ("manager@example.com", Role::PropertyManager),
+        ] {
+            let member = service
+                .register(register_request(email, "Member", Role::Developer))
+                .await
+                .expect("register")
+                .user
+                .id;
+            add_membership(&store, workspace, member, role, Scope::workspace());
+            let listed = service
+                .list_invitations(member, workspace)
+                .await
+                .unwrap_or_else(|error| panic!("a {role:?} may invite, so lists: {error:?}"));
+            assert_eq!(listed.len(), 1, "a {role:?} sees the pending invitation");
+        }
 
         let error = service
             .list_invitations(tenant, workspace)

@@ -92,6 +92,14 @@ async fn owner_with_workspace(postgres: &Postgres) -> (User, Workspace) {
     tx.create_workspace(&workspace)
         .await
         .expect("create the workspace");
+    tx.add_membership(&membership(
+        workspace.id,
+        owner.id,
+        Role::Developer,
+        Scope::workspace(),
+    ))
+    .await
+    .expect("the owner joins the workspace");
     tx.commit().await.expect("commit");
     (owner, workspace)
 }
@@ -313,6 +321,9 @@ async fn invitations_allow_one_pending_per_target_and_flip_once(pool: PgPool) {
     let mut tx = postgres.begin().await.expect("begin");
     let first = make();
     tx.create_invitation(&first).await.expect("create");
+    tx.commit().await.expect("commit");
+
+    let mut tx = postgres.begin().await.expect("begin");
     let error = tx
         .create_invitation(&make())
         .await

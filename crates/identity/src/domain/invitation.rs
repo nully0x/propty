@@ -42,6 +42,14 @@ pub fn allowed_scopes(caller: Role, target: Role) -> Option<&'static [ScopeType]
     }
 }
 
+/// Whether `caller` may invite anyone at all.
+pub fn may_invite(caller: Role) -> bool {
+    use Role::*;
+    [Client, Developer, PropertyManager, Tenant]
+        .into_iter()
+        .any(|target| allowed_scopes(caller, target).is_some())
+}
+
 /// The invitation matrix: which role a caller may invite, in which scope.
 pub fn check_invitation(caller: Role, target: Role, scope: ScopeType) -> Result<(), InviteRefusal> {
     match allowed_scopes(caller, target) {

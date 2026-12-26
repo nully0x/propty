@@ -1,30 +1,3 @@
-set dotenv-load := true
-
-# write .env from .env.example with a random password; never replaces .env
-setup:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    umask 077
-    if [ -e .env ]; then
-        echo '.env already exists; not replacing it' >&2
-        exit 1
-    fi
-    password="$(openssl rand -hex 32)"
-    sed "s/change-me/${password}/g" .env.example > .env
-    echo 'wrote .env'
-
-# start Postgres (:5333) and Redis (:6380); wait for both healthchecks
-stack-up:
-    docker compose up -d --wait
-
-# stop the stack; the volumes are kept
-stack-down:
-    docker compose down
-
-# stop the stack and delete its volumes
-stack-reset:
-    docker compose down --volumes
-
 # install the ui dependencies
 ui-install:
     npm --prefix ui install

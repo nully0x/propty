@@ -6,11 +6,11 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-propty}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (run `just setup`)}
-      POSTGRES_DB: ${POSTGRES_DB:-propty}
+      POSTGRES_USER: propty
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: propty
     ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5333}:5432"
+      - "5333:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -23,7 +23,7 @@ services:
     image: redis:8-alpine
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
+      - "6380:6379"
     volumes:
       - redis-data:/data
     healthcheck:

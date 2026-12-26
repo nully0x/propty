@@ -14,29 +14,24 @@ time, so the API and the app share one origin and one port.
 
 ## Configure
 
-`just setup` writes a `.env` file at the repository root from
-`.env.example`, with a random database password. It refuses to replace an
-existing `.env`. `.env` is git-ignored. Do not commit it.
+Create a `.env` file at the repository root and start from `.env.example`.
+The password inside `DATABASE_URL` must match `POSTGRES_PASSWORD` in
+`compose.yaml`. `.env` is git-ignored. Do not commit it.
 
-Three tools read that file. Docker Compose uses `POSTGRES_USER`,
-`POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT`, and `REDIS_PORT` for the
-containers. The server loads the file into its own environment at startup, so
-`cargo run` needs no other step. It looks for `.env` in its working directory
-and then in each parent directory. `just` loads the same file for `just test`.
+The server reads that file at startup, so `cargo run` needs no other step.
+It looks for `.env` in its working directory and then in each parent
+directory. The database tests read it too, when they compile. Docker
+Compose does not read it; `compose.yaml` sets the credentials of the
+containers.
 
-| Variable            | Purpose                                              |
-| ------------------- | ---------------------------------------------------- |
-| `POSTGRES_USER`     | Database role that owns the schema                   |
-| `POSTGRES_PASSWORD` | Password of that role                                |
-| `POSTGRES_DB`       | Database name                                        |
-| `POSTGRES_PORT`     | Host port of the container; `5333`                   |
-| `REDIS_PORT`        | Host port of the container; `6380`                   |
-| `DATABASE_URL`      | Connection string the server uses                    |
-| `REDIS_URL`         | Connection string for later slices; unused for now   |
-| `HOST`              | Server IP address to listen on; `0.0.0.0` is every interface |
-| `PORT`              | Server port; `4000`                                 |
+| Variable       | Purpose                                              |
+| -------------- | ---------------------------------------------------- |
+| `DATABASE_URL` | Connection string the server and the tests use       |
+| `REDIS_URL`    | Connection string for later slices; unused for now   |
+| `HOST`         | Server IP address to listen on; `0.0.0.0` is every interface |
+| `PORT`         | Server port; `4000`                                  |
 
-The password appears twice: in `POSTGRES_PASSWORD` and inside `DATABASE_URL`.
+The password appears twice: in `compose.yaml` and inside `DATABASE_URL`.
 Keep the two equal.
 
 The server also reads `PROPTY_DB_MAX_CONNECTIONS` (default `10`). Each server
@@ -63,20 +58,19 @@ server and 5173 is the Vite dev server.
 Postgres and Redis run from `compose.yaml`:
 
 ```bash
-just stack-up       # start both and wait for their healthchecks
-just stack-down     # stop both; the volumes are kept
-just stack-reset    # stop both and delete the volumes
+docker compose up -d --wait       # start both and wait for their healthchecks
+docker compose down               # stop both; the volumes are kept
+docker compose down --volumes     # stop both and delete the volumes
 ```
 
-The containers publish `127.0.0.1:5333` (Postgres) and `127.0.0.1:6380`
-(Redis) only. The data lives in the volumes `propty_postgres-data` and
-`propty_redis-data`.
+The containers publish port 5333 (Postgres) on every interface and
+`127.0.0.1:6380` (Redis). The data lives in the volumes
+`propty_postgres-data` and `propty_redis-data`.
 
 ## Build and run
 
 ```bash
-just setup                           # writes .env
-just stack-up                       # Postgres and Redis
+docker compose up -d --wait             # Postgres and Redis
 npm --prefix ui install
 npm --prefix ui run build                # writes ui/dist
 cargo build --release -p propty-server   # embeds ui/dist
@@ -102,7 +96,7 @@ Start the services once, then run the API in one terminal and the UI with hot
 reload in another:
 
 ```bash
-just stack-up                   # once
+docker compose up -d --wait       # once
 just dev                        # :4000; cargo run -p propty-server is the same
 just dev-ui                     # :5173 on every interface, proxies /api to :4000
 ```
@@ -118,10 +112,10 @@ just verify        # fmt, clippy, cargo test, svelte-check, vitest
 just e2e           # routing checks and an identity flow, against a running server on :4000
 ```
 
-The identity tests need a Postgres server. `just test` passes `DATABASE_URL`
-from `.env` to them, and each test gets a fresh database on that server,
-which it drops afterwards. Without `DATABASE_URL` these tests fail; they do
-not skip. The two `propty-core` tests still read `TEST_DATABASE_URL`.
+The identity tests need a Postgres server. They read `DATABASE_URL` from
+`.env` when they compile, and each test gets a fresh database on that server,
+which it drops afterwards. The two `propty-core` tests still read
+`TEST_DATABASE_URL`.
 
 `just e2e` registers users named `e2e-<timestamp>@example.com` in the
 database of the server it tests.

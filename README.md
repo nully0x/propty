@@ -18,10 +18,11 @@ time, so the API and the app share one origin and one port.
 `.env.example`, with a random database password. It refuses to replace an
 existing `.env`. `.env` is git-ignored. Do not commit it.
 
-Two tools read that file. Docker Compose uses `POSTGRES_USER`,
+Three tools read that file. Docker Compose uses `POSTGRES_USER`,
 `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT`, and `REDIS_PORT` for the
-containers. `just` loads `DATABASE_URL`, `REDIS_URL`, `HOST`, and `PORT` into
-the environment of the server.
+containers. The server loads the file into its own environment at startup, so
+`cargo run` needs no other step. It looks for `.env` in its working directory
+and then in each parent directory. `just` loads the same file for `just test`.
 
 | Variable            | Purpose                                              |
 | ------------------- | ---------------------------------------------------- |
@@ -41,7 +42,9 @@ Keep the two equal.
 The server also reads `PROPTY_DB_MAX_CONNECTIONS` (default `10`). Each server
 variable has a matching flag: `--database-url`, `--host`, `--port`,
 `--db-max-connections`. A flag overrides the variable:
-`just dev --host 127.0.0.1 --port 4000`.
+`just dev --host 127.0.0.1 --port 4000`. A variable that is already in the
+environment keeps its value, so the order is flag, then environment, then
+`.env`, then the default.
 
 ### Network access
 
@@ -77,8 +80,7 @@ just stack-up                       # Postgres and Redis
 npm --prefix ui install
 npm --prefix ui run build                # writes ui/dist
 cargo build --release -p propty-server   # embeds ui/dist
-set -a; . ./.env; set +a                # loads DATABASE_URL
-./target/release/propty-server
+./target/release/propty-server       # reads .env
 ```
 
 Open <http://127.0.0.1:4000>. `GET /api/v1/health` returns
@@ -101,7 +103,7 @@ reload in another:
 
 ```bash
 just stack-up                   # once
-just dev                        # :4000
+just dev                        # :4000; cargo run -p propty-server is the same
 just dev-ui                     # :5173 on every interface, proxies /api to :4000
 ```
 

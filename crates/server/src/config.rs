@@ -36,6 +36,22 @@ impl Config {
     }
 }
 
+/// Reads `.env` from the working directory, or the nearest parent that has
+/// one, into the environment. A variable that is already set keeps its value,
+/// so the environment wins over the file and a flag wins over both. A missing
+/// file is not an error.
+pub fn load_env_file() -> anyhow::Result<()> {
+    match dotenvy::dotenv() {
+        Ok(_) => Ok(()),
+        Err(error) if error.not_found() => Ok(()),
+        Err(dotenvy::Error::LineParse(_, column)) => {
+            // The parser's own message quotes the line, which can hold the password.
+            anyhow::bail!(".env holds a malformed line (column {column})")
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

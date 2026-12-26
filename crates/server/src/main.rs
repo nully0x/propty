@@ -19,7 +19,7 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
+use crate::config::{Config, load_env_file};
 use crate::state::AppState;
 
 /// Every SQL file in `migrations/`, in version order. Relative to this crate.
@@ -52,6 +52,8 @@ pub async fn connect(database_url: &str, max_connections: u32) -> Result<PgPool,
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // First, so RUST_LOG in .env applies to tracing too.
+    load_env_file()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

@@ -1281,6 +1281,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "dotenvy",
  "mime_guess",
  "propty-core",
  "propty-identity",

@@ -101,7 +101,7 @@ authed() {
 }
 
 identity() {
-  local stamp="$(date +%s)" password='correct horse battery staple'
+  local stamp="$(date +%s%N)" password='correct horse battery staple'
   local email="e2e-$stamp@example.com" other_email="e2e-other-$stamp@example.com"
   local api="$base/api/v1/identity"
   local out code body token workspace invite_token invitation other_token tenant_token
@@ -199,8 +199,212 @@ identity() {
 }
 
 identity
+projects() {
+  local stamp="$(date +%s%N)" password='correct horse battery staple'
+  local email="e2e-proj-$stamp@example.com" client_email="e2e-client-$stamp@example.com"
+  local other_email="e2e-other-$stamp@example.com"
+  local api="$base/api/v1/projects" idapi="$base/api/v1/identity"
+  local out code body token workspace project first second third update media client_token
 
-if [ "$failures" -ne 0 ]; then
+  out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$email\",\"password\":\"$password\",\"full_name\":\"E2E Dev\",\"workspace_name\":\"E2E Homes\",\"starting_role\":\"developer\"}" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  token=$(json_field "$body" token); workspace=$(json_field "$(grep -oE '"memberships":\[.*' <<<"$body" | head -1)" workspace_id)
+  if [ "$code" != "201" ] || [ -z "$token" ] || [ -z "$workspace" ]; then
+    echo "FAIL register ($code): $body"; failures=$((failures + 1)); return
+  fi
+
+  expect GET "/api/v1/projects/workspaces/$workspace" 401 'application/json' '"code":"unauthorized"'
+
+  out=$(authed POST "$api/workspaces/$workspace" "$token" '{"name":"Lekki Villa","description":"A duplex","location":"Plot 7, Lekki","planned_budget":"1250000.00","currency":"NGN","start_date":"2026-01-15","target_completion_date":"2026-12-15"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); project=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$project" ]; then
+    echo "FAIL create project ($code): $body"; failures=$((failures + 1)); return
+  fi
+  if [[ "$body" == *'"status":"planning"'* && "$body" == *'"planned_budget":"1250000.00"'* ]]; then
+    echo "ok   POST /api/v1/projects/workspaces/$workspace -> 201, planning, 1250000.00 NGN"
+  else
+    echo "FAIL create project body: $body"; failures=$((failures + 1))
+  fi
+
+  make_milestone() {
+    authed POST "$api/$project/milestones" "$token" "{\"title\":\"$1\"}" | head -n -1
+  }
+  first=$(json_field "$(make_milestone Foundation)" id)
+  second=$(json_field "$(make_milestone Framing)" id)
+  third=$(json_field "$(make_milestone Roof)" id)
+  if [ -z "$first" ] || [ -z "$second" ] || [ -z "$third" ]; then
+    echo "FAIL milestones: $first $second $third"; failures=$((failures + 1)); return
+  fi
+  echo "ok   POST milestones x3 -> created"
+
+  out=$(authed PUT "$api/$project/milestones/order" "$token" "{\"milestone_ids\":[\"$third\",\"$first\",\"$second\"]}")
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [ "$(json_field "$body" id)" != "$third" ]; then
+    echo "FAIL reorder: $code $body"; failures=$((failures + 1))
+  else
+    echo "ok   PUT .../milestones/order -> 200 with Roof first"
+  fi
+  out=$(authed PUT "$api/$project/milestones/order" "$token" "{\"milestone_ids\":[\"$first\"]}")
+  if [ "$(tail -1 <<<"$out")" != "400" ]; then
+    echo "FAIL an order that leaves milestones out must be 400: $out"; failures=$((failures + 1))
+  else
+    echo "ok   an incomplete order -> 400"
+  fi
+  authed PUT "$api/$project/milestones/order" "$token" "{\"milestone_ids\":[\"$first\",\"$second\",\"$third\"]}" > /dev/null
+
+  out=$(authed PATCH "$api/$project/milestones/$first" "$token" '{"status":"completed"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"completed_at":"2'* ]]; then
+    echo "FAIL complete milestone ($code): $body"; failures=$((failures + 1))
+  else
+    echo "ok   PATCH milestone -> 200, completed_at stamped"
+  fi
+
+  out=$(authed GET "$api/$project/milestones" "$token"); code=$(tail -1 <<<"$out")
+  if [ "$code" == "200" ]; then
+    echo "ok   GET milestones -> 200, $(grep -oE '"sequence_order":[0-9]+' <<<"$out" | tr '\n' ' ')"
+  else
+    echo "FAIL list milestones: $code"; failures=$((failures + 1))
+  fi
+
+  out=$(authed PATCH "$api/$project" "$token" '{"status":"in_progress"}')
+  if [ "$(tail -1 <<<"$out")" == "200" ]; then
+    echo "ok   PATCH project -> 200, in_progress"
+  else
+    echo "FAIL patch project: $out"; failures=$((failures + 1))
+  fi
+
+  out=$(authed POST "$api/$project/updates" "$token" "{\"title\":\"Week 4\",\"body\":\"Poured the foundation.\",\"milestone_id\":\"$first\",\"recorded_at\":\"2026-03-01T09:00:00Z\"}")
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); update=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$update" ]; then
+    echo "FAIL post update ($code): $body"; failures=$((failures + 1)); return
+  fi
+  echo "ok   POST update linked to the milestone -> 201"
+
+  local photo; photo=$(mktemp --suffix=.png)
+  echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$photo"
+  out=$(curl -sS -X POST "$api/$project/updates/$update/media" -H "authorization: Bearer $token" \
+    -F "file=@$photo;type=image/png" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); media=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$media" ]; then
+    echo "FAIL upload ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  echo "ok   POST .../updates/$update/media -> 201 with a download_url"
+
+  local download; download=$(curl -sS -o "$photo.downloaded" -w '%{http_code} %{content_type}' \
+    -H "authorization: Bearer $token" "$api/media/$media/download")
+  if [ "$download" != "200 image/png" ] || ! cmp -s "$photo" "$photo.downloaded"; then
+    echo "FAIL download: $download"; failures=$((failures + 1))
+  else
+    echo "ok   GET .../media/$media/download -> 200 image/png, the same bytes"
+  fi
+
+  local big; big=$(mktemp --suffix=.png)
+  head -c 8 "$photo" > "$big"; head -c 10485761 /dev/zero >> "$big"
+  out=$(curl -sS -X POST "$api/$project/updates/$update/media" -H "authorization: Bearer $token" \
+    -F "file=@$big;type=image/png" -w '\n%{http_code}')
+  if [ "$(tail -1 <<<"$out")" != "413" ] || [[ "$(head -n -1 <<<"$out")" != *'"code":"payload_too_large"'* ]]; then
+    echo "FAIL a file over 10 MiB must be 413 in the error contract: $out"; failures=$((failures + 1))
+  else
+    echo "ok   a file over 10 MiB -> 413 payload_too_large"
+  fi
+  rm -f "$photo" "$photo.downloaded" "$big"
+
+  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"$client_email\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
+  local invite_token; invite_token=$(json_field "$(head -n -1 <<<"$out")" token)
+  out=$(curl -sS -X POST "$idapi/invitations/accept" -H 'content-type: application/json' \
+    -d "{\"token\":\"$invite_token\",\"password\":\"$password\",\"full_name\":\"E2E Client\"}" -w '\n%{http_code}')
+  client_token=$(json_field "$(head -n -1 <<<"$out")" token)
+  if [ -z "$client_token" ]; then
+    echo "FAIL the client accepts: $out"; failures=$((failures + 1)); return
+  fi
+  echo "ok   the client accepts the invitation"
+
+  out=$(authed GET "$api/workspaces/$workspace" "$client_token"); code=$(tail -1 <<<"$out")
+  if [ "$code" == "200" ] && [[ "$(head -n -1 <<<"$out")" == *'"milestones_completed":1'* ]]; then
+    echo "ok   the client lists the project: 1 of 3 milestones completed"
+  else
+    echo "FAIL the client lists the project: $code $out"; failures=$((failures + 1))
+  fi
+  out=$(authed GET "$api/$project" "$client_token")
+  [[ "$(tail -1 <<<"$out")" == "200" ]] && echo "ok   the client reads the project -> 200" \
+    || { echo "FAIL the client reads the project: $out"; failures=$((failures + 1)); }
+  out=$(authed GET "$api/$project/updates" "$client_token")
+  if [[ "$(tail -1 <<<"$out")" == "200" && "$(head -n -1 <<<"$out")" == *'"media":[{"id":"'$media'"'* ]]; then
+    echo "ok   the client reads the feed with the photo"
+  else
+    echo "FAIL the client reads the feed: $out"; failures=$((failures + 1))
+  fi
+  download=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $client_token" "$api/media/$media/download")
+  [[ "$download" == "200" ]] && echo "ok   the client downloads the photo -> 200" \
+    || { echo "FAIL the client downloads the photo: $download"; failures=$((failures + 1)); }
+
+  local together; together=$(mktemp --suffix=.png)
+  echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$together"
+  out=$(curl -sS -X POST "$api/$project/updates" -H "authorization: Bearer $token" \
+    -F "update={\"title\":\"Week 5\",\"body\":\"Roof trusses set.\",\"milestone_id\":\"$third\"};type=application/json" \
+    -F "file=@$together;filename=roof.png;type=image/png" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  local together_media; together_media=$(grep -oE '/media/[0-9a-f-]{36}/download' <<<"$body" | head -1 | cut -d/ -f3)
+  if [ "$code" != "201" ] || [ -z "$together_media" ] || [[ "$body" != *'"title":"Week 5"'* || "$body" != *'"file_name":"roof.png"'* ]]; then
+    echo "FAIL an update with its file in one request ($code): $body"; failures=$((failures + 1)); rm -f "$together"; return
+  fi
+  echo "ok   POST .../updates with the update and one file -> 201 with the attachment"
+  out=$(curl -sS -X POST "$api/$project/updates" -H "authorization: Bearer $token" \
+    -F 'update={"title":"Bad","body":"x"};type=application/json' \
+    -F "file=@$together;filename=fake.pdf;type=application/pdf" -w '\n%{http_code}')
+  if [ "$(tail -1 <<<"$out")" != "400" ]; then
+    echo "FAIL a file that is not what it says must refuse the whole request: $out"; failures=$((failures + 1))
+  else
+    echo "ok   one wrong file in the request -> 400, nothing stored"
+  fi
+  rm -f "$together"
+  out=$(authed DELETE "$api/media/$together_media" "$token")
+  if [ "$(tail -1 <<<"$out")" != "204" ]; then
+    echo "FAIL delete: $out"; failures=$((failures + 1))
+  else
+    echo "ok   DELETE .../media/$together_media -> 204"
+  fi
+  download=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $token" "$api/media/$together_media/download")
+  [[ "$download" == "404" ]] && echo "ok   the deleted attachment -> 404" \
+    || { echo "FAIL a deleted attachment must be gone: $download"; failures=$((failures + 1)); }
+  out=$(authed DELETE "$api/media/$together_media" "$token")
+  [[ "$(tail -1 <<<"$out")" == "404" ]] && echo "ok   deleting it again -> 404" \
+    || { echo "FAIL deleting twice must be 404: $out"; failures=$((failures + 1)); }
+
+  local refused=0
+  while read -r method path data; do
+    out=$(authed "$method" "$path" "$client_token" "$data")
+    [ "$(tail -1 <<<"$out")" == "403" ] || { refused=$((refused + 1)); echo "  $method $path -> $(tail -1 <<<"$out")"; }
+  done <<ROUTES
+POST $api/workspaces/$workspace {"name":"x","planned_budget":"1","currency":"NGN","start_date":"2026-01-15","target_completion_date":"2026-12-15"}
+PATCH $api/$project {"name":"x"}
+POST $api/$project/milestones {"title":"x"}
+PATCH $api/$project/milestones/$first {}
+POST $api/$project/updates {"title":"x","body":"y"}
+ROUTES
+  if [ "$refused" -eq 0 ]; then
+    echo "ok   every write by the client -> 403"
+  else
+    echo "FAIL $refused write(s) by the client were not refused"; failures=$((failures + 1))
+  fi
+
+  out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$other_email\",\"password\":\"$password\",\"full_name\":\"E2E Other\",\"workspace_name\":\"Other Homes\",\"starting_role\":\"developer\"}")
+  local other_token; other_token=$(json_field "$out" token)
+  out=$(authed GET "$api/workspaces/$workspace" "$other_token")
+  [[ "$(tail -1 <<<"$out")" == "404" ]] && echo "ok   a non-member gets 404" \
+    || { echo "FAIL a non-member must get 404: $out"; failures=$((failures + 1)); }
+
+  authed POST "$idapi/logout" "$client_token" > /dev/null
+  out=$(authed GET "$api/workspaces/$workspace" "$client_token")
+  [[ "$(tail -1 <<<"$out")" == "401" ]] && echo "ok   a logged-out session gets 401 on projects" \
+    || { echo "FAIL a logged-out session must get 401: $out"; failures=$((failures + 1)); }
+}
+
+projects
+if [ $failures -ne 0 ]; then
   echo "$failures check(s) failed"
   exit 1
 fi

@@ -1,3 +1,4 @@
+mod access;
 mod config;
 mod state;
 mod static_assets;
@@ -12,14 +13,20 @@ use clap::Parser;
 use propty_identity::IdentityService;
 use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
 use propty_identity::adapters::http::{CookieOptions, router as identity_router};
-use propty_identity::adapters::postgres::Postgres;
+use propty_identity::adapters::postgres::Postgres as IdentityStore;
+use propty_projects::ProjectsService;
+use propty_projects::adapters::http::router as projects_router;
+use propty_projects::adapters::postgres::Postgres as ProjectStore;
+use propty_projects::adapters::storage::{LocalDisk, S3, S3Settings};
+use propty_projects::ports::outbound::StoragePort;
 use serde::Serialize;
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{Config, load_env_file};
+use crate::access::IdentityAccess;
+use crate::config::{Config, StorageSettings, load_env_file};
 use crate::state::AppState;
 
 /// Every SQL file in `migrations/`, in version order. Relative to this crate.
@@ -61,18 +68,45 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::parse();
+    let storage_settings = config.storage_settings()?;
     let db = connect(&config.database_url, config.db_max_connections).await?;
     tracing::info!(migrations = MIGRATOR.iter().count(), "database ready");
 
     // Adapters go into the services, the services into the state, and the
     // state into the router. Nothing else in this crate knows a concrete type.
     let identity = Arc::new(IdentityService::new(
-        Arc::new(Postgres::new(db)),
+        Arc::new(IdentityStore::new(db.clone())),
         Arc::new(ArgonHasher),
         Arc::new(RandomTokens),
     ));
+    let access = Arc::new(IdentityAccess(identity.clone()));
+    let storage: Arc<dyn StoragePort> = match storage_settings {
+        StorageSettings::Local { dir } => Arc::new(LocalDisk::new(dir)),
+        StorageSettings::S3 {
+            endpoint,
+            bucket,
+            region,
+            access_key,
+            secret_key,
+        } => Arc::new(
+            S3::connect(S3Settings {
+                endpoint,
+                bucket,
+                region,
+                access_key,
+                secret_key,
+            })
+            .await?,
+        ),
+    };
+    tracing::info!(backend = ?config.storage_backend, "storage ready");
+    let projects = Arc::new(ProjectsService::new(
+        Arc::new(ProjectStore::new(db)),
+        access,
+        storage,
+    ));
     let app = router(
-        AppState { identity },
+        AppState { identity, projects },
         CookieOptions {
             secure: config.cookie_secure,
         },
@@ -92,11 +126,18 @@ async fn main() -> anyhow::Result<()> {
 
 /// The API under `/api/v1`, plus the UI for every other path.
 fn router(state: AppState, cookies: CookieOptions) -> Router {
+    // The session port the projects handlers use is identity's own resolver.
+    let sessions: Arc<dyn propty_projects::ports::outbound::SessionResolver> =
+        Arc::new(IdentityAccess(state.identity.clone()));
     Router::new()
         .route("/api/v1/health", get(health))
         .nest(
             "/api/v1/identity",
             identity_router(state.identity.clone(), cookies),
+        )
+        .nest(
+            "/api/v1/projects",
+            projects_router(state.projects.clone(), sessions),
         )
         .fallback(static_assets::serve)
 }
@@ -113,26 +154,43 @@ async fn health() -> Json<Health> {
 #[cfg(test)]
 mod tests {
     use axum::body::{Body, to_bytes};
-    use axum::http::{HeaderName, Request, StatusCode, header};
+    use axum::http::{HeaderMap, HeaderName, Request, StatusCode, header};
     use axum::response::Response;
     use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
     use propty_identity::in_memory::InMemory;
+    use propty_projects::adapters::storage::LocalDisk;
+    use propty_projects::in_memory::InMemory as ProjectMemory;
+    use serde_json::Value;
     use tower::ServiceExt;
 
     use super::*;
 
     const ROUTE_NOT_FOUND: &str = r#"{"error":{"code":"not_found","message":"route not found"}}"#;
 
-    /// The real identity service over the in-memory repositories; the
-    /// routing tests do not touch the database.
+    /// The real services over the in-memory repositories; the routing tests
+    /// do not touch the database. Uploads go to `folder`.
+    fn state_in(folder: std::path::PathBuf) -> AppState {
+        let identity: Arc<dyn propty_identity::IdentityUseCases> = Arc::new(IdentityService::new(
+            Arc::new(InMemory::default()),
+            Arc::new(ArgonHasher),
+            Arc::new(RandomTokens),
+        ));
+        let projects: Arc<dyn propty_projects::ProjectsUseCases> = Arc::new(ProjectsService::new(
+            Arc::new(ProjectMemory::default()),
+            Arc::new(IdentityAccess(identity.clone())),
+            Arc::new(LocalDisk::new(folder)),
+        ));
+        AppState { identity, projects }
+    }
+
     fn state() -> AppState {
-        AppState {
-            identity: Arc::new(IdentityService::new(
-                Arc::new(InMemory::default()),
-                Arc::new(ArgonHasher),
-                Arc::new(RandomTokens),
-            )),
-        }
+        state_in(std::env::temp_dir().join(format!(
+            "propty-server-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock")
+                .as_nanos()
+        )))
     }
 
     fn request(method: &str, uri: &str) -> Request<Body> {
@@ -335,5 +393,264 @@ mod tests {
         connect(&url, 2)
             .await
             .expect("a second startup finds nothing to apply and succeeds");
+    }
+
+    fn cookie_of(headers: &HeaderMap) -> String {
+        let set_cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .expect("a set-cookie header");
+        set_cookie
+            .split(';')
+            .next()
+            .expect("a cookie attribute")
+            .to_owned()
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        if let Some(content_type) = content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).expect("a test request"))
+            .await
+            .expect("the router serves the request");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a readable body");
+        (status, headers, bytes.to_vec())
+    }
+
+    async fn json_call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let body = body
+            .map(|value| value.to_string().into_bytes())
+            .unwrap_or_default();
+        let (status, headers, bytes) =
+            call(app, method, uri, cookie, Some("application/json"), body).await;
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, value)
+    }
+
+    fn field(value: &Value, name: &str) -> String {
+        value[name].as_str().expect(name).to_owned()
+    }
+
+    #[tokio::test]
+    async fn the_projects_routes_are_mounted() {
+        let response = send(
+            "GET",
+            "/api/v1/projects/00000000-0000-4000-8000-000000000000",
+        )
+        .await;
+        assert_json(
+            response,
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"code":"unauthorized","message":"authentication required"}}"#,
+            "/api/v1/projects/{id}",
+        )
+        .await;
+        let response = send(
+            "GET",
+            "/api/v1/projects/workspaces/00000000-0000-4000-8000-000000000000",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The seam between the two modules: a session identity issues is a
+    /// session projects accepts, and the roles identity holds for a member
+    /// are the roles projects enforces. The bridge is the real one.
+    #[tokio::test]
+    async fn the_identity_bridge_carries_sessions_and_roles_into_projects() {
+        let folder = std::env::temp_dir().join(format!(
+            "propty-server-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock")
+                .as_nanos()
+        ));
+        let app = router(state_in(folder.clone()), CookieOptions { secure: false });
+        let register = |email: &str, role: &str| {
+            serde_json::json!({
+                "email": email, "password": "correct horse battery staple",
+                "full_name": "Test User", "workspace_name": "Acme Homes", "starting_role": role
+            })
+        };
+
+        let (status, headers, dev) = json_call(
+            &app,
+            "POST",
+            "/api/v1/identity/register",
+            None,
+            Some(register("dev@example.com", "developer")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{dev}");
+        let dev_cookie = cookie_of(&headers);
+        let workspace = field(&dev["memberships"][0], "workspace_id");
+
+        let project_body = serde_json::json!({
+            "name": "Lekki Villa", "planned_budget": "1250000.00", "currency": "NGN",
+            "start_date": "2026-01-15", "target_completion_date": "2026-12-15"
+        });
+        let (status, _, project) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/projects/workspaces/{workspace}"),
+            Some(&dev_cookie),
+            Some(project_body.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "the session cookie signs the developer in: {project}"
+        );
+        let project_id = field(&project, "id");
+
+        let (status, _, created) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/identity/workspaces/{workspace}/invitations"),
+            Some(&dev_cookie),
+            Some(serde_json::json!({ "email": "client@example.com", "role": "client", "scope_type": "workspace" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (status, headers, accepted) = json_call(
+            &app,
+            "POST",
+            "/api/v1/identity/invitations/accept",
+            None,
+            Some(serde_json::json!({ "token": field(&created, "token"), "password": "correct horse battery staple", "full_name": "Client" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        let client_cookie = cookie_of(&headers);
+
+        let (status, _, client_view) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/projects/workspaces/{workspace}"),
+            Some(&client_cookie),
+            Some(project_body.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "the client's membership is read-only: {client_view}"
+        );
+        let (status, _, listed) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/projects/workspaces/{workspace}"),
+            Some(&client_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "and the client reads: {listed}");
+        assert_eq!(listed.as_array().expect("an array").len(), 1);
+
+        let (status, headers, _) = json_call(
+            &app,
+            "POST",
+            "/api/v1/identity/register",
+            None,
+            Some(register("stranger@example.com", "developer")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let stranger_cookie = cookie_of(&headers);
+        let (status, _, response) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/projects/workspaces/{workspace}"),
+            Some(&stranger_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a session without a membership is a non-member: {response}"
+        );
+        assert_eq!(response["error"]["message"], "workspace not found");
+
+        let (status, _, update) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/projects/{project_id}/updates"),
+            Some(&dev_cookie),
+            Some(serde_json::json!({ "title": "Week 1", "body": "Cleared the site." })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{update}");
+
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let mut body =
+            b"--propty\r\nContent-Disposition: form-data; name=\"file\"; filename=\"site.png\"\r\nContent-Type: image/png\r\n\r\n"
+                .to_vec();
+        body.extend_from_slice(png);
+        body.extend_from_slice(b"\r\n--propty--\r\n");
+        let (status, _, media) = call(
+            &app,
+            "POST",
+            &format!(
+                "/api/v1/projects/{project_id}/updates/{}/media",
+                field(&update, "id")
+            ),
+            Some(&dev_cookie),
+            Some("multipart/form-data; boundary=propty"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let media: Value = serde_json::from_slice(&media).expect("the attachment");
+        let media_id = field(&media, "id");
+        assert_eq!(
+            std::fs::read(folder.join(&media_id)).expect("the file is on disk"),
+            png,
+            "the local disk adapter writes under the configured folder"
+        );
+
+        let (status, headers, bytes) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/projects/media/{media_id}/download"),
+            Some(&client_cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the client downloads the photo");
+        assert_eq!(bytes, png);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("image/png")
+        );
+        std::fs::remove_dir_all(&folder).expect("the test removes its folder");
     }
 }

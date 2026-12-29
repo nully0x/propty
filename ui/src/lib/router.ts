@@ -3,7 +3,11 @@ export type Route =
   | { name: 'signup' }
   | { name: 'login'; next: string | null }
   | { name: 'accept'; token: string | null }
-  | { name: 'account' };
+  | { name: 'account' }
+  | { name: 'projects'; workspaceId: string }
+  | { name: 'project'; projectId: string };
+
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
 export function resolve(pathname: string, search: string): Route {
   switch (pathname) {
@@ -15,8 +19,13 @@ export function resolve(pathname: string, search: string): Route {
       return { name: 'login', next: new URLSearchParams(search).get('next') };
     case '/accept':
       return { name: 'accept', token: new URLSearchParams(search).get('token') };
-    default:
+    default: {
+      const projects = pathname.match(new RegExp(`^/workspaces/(${UUID})/projects$`));
+      if (projects) return { name: 'projects', workspaceId: projects[1] };
+      const project = pathname.match(new RegExp(`^/projects/(${UUID})$`));
+      if (project) return { name: 'project', projectId: project[1] };
       return { name: 'home' };
+    }
   }
 }
 

@@ -28,7 +28,7 @@ exact JSON body.
 
 - Server: `cargo run -p propty-server` from the repository root reads `.env`
   and listens on `:4000`. A debug build serves `ui/dist` from disk.
-- UI: `npm --prefix ui run dev` serves `:5173` and proxies `/api` to `:4000`.
+- UI: `yarn dev` serves `:5173` and proxies `/api` to `:4000`.
 - Checks: `just lint`, `just test`, `just ui-check`, `just ui-test`. `just` is
   on PATH only inside `nix develop`, so run `nix develop -c just <recipe>`.
 - Browser: `agent-browser --engine firefox --session <name>`. Firefox is on

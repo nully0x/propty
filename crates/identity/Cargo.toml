@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 propty-core.workspace = true
+propty-http.workspace = true
 
 anyhow.workspace = true
 argon2.workspace = true

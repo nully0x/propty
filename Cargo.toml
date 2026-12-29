@@ -10,11 +10,13 @@ rust-version = "1.88"
 [workspace.dependencies]
 propty-core = { path = "crates/core" }
 propty-identity = { path = "crates/identity" }
+propty-projects = { path = "crates/projects" }
+propty-http = { path = "crates/http" }
 
 anyhow = "1"
 argon2 = "0.6"
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 axum-extra = { version = "0.12", features = ["cookie", "with-rejection"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -23,6 +25,7 @@ dotenvy = "0.15"
 mime_guess = "2"
 rand = "0.10"
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+rust-s3 = { version = "0.39", default-features = false, features = ["fail-on-err", "tokio-rustls-tls-ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -37,6 +40,7 @@ sqlx = { version = "0.9", features = [
 ] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

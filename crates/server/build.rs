@@ -15,7 +15,7 @@ fn main() {
         dist
     } else if env::var("PROFILE").expect("cargo sets PROFILE") == "release" {
         panic!(
-            "ui/dist/index.html is missing: run `npm --prefix ui run build` before a release build"
+            "ui/dist/index.html is missing: run `yarn --cwd ui run build` before a release build"
         );
     } else {
         let folder =
@@ -38,7 +38,7 @@ const NOT_BUILT_PAGE: &str = r#"<!doctype html>
   <body>
     <p>The UI is not built. This debug binary embeds a placeholder.</p>
     <p>
-      Run <code>npm --prefix ui install &amp;&amp; npm --prefix ui run build</code>,
+      Run <code>yarn --cwd ui install &amp;&amp; yarn --cwd ui run build</code>,
       then <code>cargo build -p propty-server</code>.
     </p>
   </body>

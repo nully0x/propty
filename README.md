@@ -30,6 +30,13 @@ containers.
 | `REDIS_URL`    | Connection string for later slices; unused for now   |
 | `HOST`         | Server IP address to listen on; `0.0.0.0` is every interface |
 | `PORT`         | Server port; `4000`                                  |
+| `STORAGE_BACKEND` | `local` (default) or `s3`                         |
+| `UPLOAD_DIR`   | Folder for the `local` backend; `./data/uploads`      |
+| `S3_ENDPOINT`  | S3 API address; `http://127.0.0.1:9000` for RustFS    |
+| `S3_BUCKET`    | Bucket name; `propty`; created when it is missing     |
+| `S3_REGION`    | Region name; `us-east-1`                              |
+| `S3_ACCESS_KEY` | S3 access key                                        |
+| `S3_SECRET_KEY` | S3 secret key                                        |
 
 The password appears twice: in `compose.yaml` and inside `DATABASE_URL`.
 Keep the two equal.
@@ -40,6 +47,13 @@ variable has a matching flag: `--database-url`, `--host`, `--port`,
 `just dev --host 127.0.0.1 --port 4000`. A variable that is already in the
 environment keeps its value, so the order is flag, then environment, then
 `.env`, then the default.
+
+Uploads go to `UPLOAD_DIR` (`./data/uploads` by default, or `--upload-dir`),
+one file per attachment. `.gitignore` leaves `data/` out of the repository.
+To keep uploads in the RustFS service instead, set `STORAGE_BACKEND=s3` with
+the `S3_*` values from `.env.example`; the bucket is created on startup when
+it does not exist. `S3_ENDPOINT`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY` are
+required for `s3`; the others have defaults.
 
 ### Network access
 
@@ -55,24 +69,27 @@ server and 5173 is the Vite dev server.
 
 ## Services
 
-Postgres and Redis run from `compose.yaml`:
+Postgres, Redis, and RustFS run from `compose.yaml` (the credentials in it
+are literal development values):
 
 ```bash
-docker compose up -d --wait       # start both and wait for their healthchecks
-docker compose down               # stop both; the volumes are kept
-docker compose down --volumes     # stop both and delete the volumes
+docker compose up -d --wait       # start, and wait for their healthchecks
+docker compose down               # stop; the volumes are kept
+docker compose down --volumes     # stop and delete the volumes
 ```
 
-The containers publish port 5333 (Postgres) on every interface and
-`127.0.0.1:6380` (Redis). The data lives in the volumes
-`propty_postgres-data` and `propty_redis-data`.
+Postgres publishes port 5333 on every interface, Redis publishes
+`127.0.0.1:6380`, and RustFS publishes 9000 (S3 API) and 9001 (console on
+`http://127.0.0.1:9001`, credentials `propty` / `propty-dev`). The data lives
+in the volumes `propty_postgres-data`, `propty_redis-data`, and
+`propty_rustfs-data`.
 
 ## Build and run
 
 ```bash
 docker compose up -d --wait             # Postgres and Redis
-npm --prefix ui install
-npm --prefix ui run build                # writes ui/dist
+yarn --cwd ui install
+yarn --cwd ui run build                # writes ui/dist
 cargo build --release -p propty-server   # embeds ui/dist
 ./target/release/propty-server       # reads .env
 ```
@@ -105,17 +122,30 @@ Open <http://127.0.0.1:5173>, or `http://<host address>:5173` from another
 device. In a debug build the server reads `ui/dist`
 from disk at request time, so a UI rebuild needs no Rust rebuild.
 
+The UI is installed and run with yarn 1; `yarn --cwd ui <script>` is what
+the `ui-*` recipes run. `ui/.yarnrc` turns engine checks off, as npm did, so
+the install works on Node 24 (`nix develop`) and on Node 25.
+
 ## Verify
 
 ```bash
 just verify        # fmt, clippy, cargo test, svelte-check, vitest
-just e2e           # routing checks and an identity flow, against a running server on :4000
+just e2e           # routing checks, an identity flow, and a projects flow, against a running server on :4000
 ```
 
-The identity tests need a Postgres server. They read `DATABASE_URL` from
-`.env` when they compile, and each test gets a fresh database on that server,
-which it drops afterwards. The two `propty-core` tests still read
-`TEST_DATABASE_URL`.
+The identity and projects tests need a Postgres server. They read
+`DATABASE_URL` from `.env` when they compile, and each test gets a fresh
+database on that server, which it drops afterwards. The two `propty-core`
+tests still read `TEST_DATABASE_URL`.
+
+The S3 storage tests need RustFS. They run when `TEST_S3_ENDPOINT`,
+`TEST_S3_ACCESS_KEY`, and `TEST_S3_SECRET_KEY` are set:
+
+```bash
+TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
+TEST_S3_ACCESS_KEY=propty TEST_S3_SECRET_KEY=propty-dev \
+just test
+```
 
 `just e2e` registers users named `e2e-<timestamp>@example.com` in the
 database of the server it tests.
@@ -128,8 +158,10 @@ Every domain crate has the same four parts: `domain`, `ports`, `service`,
 ```
 crates/core/       ids, types, AppError. No framework imports.
 crates/identity/   Slice 01: auth, workspaces, roles, scoped invitations
+crates/projects/   Slice 02: projects, milestones, progress updates with media
+crates/http/       the shared HTTP contract: error body, extractors, session token
 crates/server/     the binary: config, state, pool and migrations, wiring, static assets
-crates/projects,ledger,assets,leasing/   reserved for Slices 02 to 06
+crates/ledger,assets,leasing/   reserved for Slices 03 to 06
 migrations/        SQLx migrations, one file per slice
 ui/                Svelte 5 + Vite; ui/dist is embedded
 docs/              api.md, architecture.md, ui.md, checkpoints/

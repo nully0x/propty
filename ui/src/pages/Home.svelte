@@ -29,12 +29,23 @@
   });
 
   const workspaces = $derived.by(() => {
-    const byId = new Map<string, { id: string; name: string; roles: string[]; canInvite: boolean }>();
+    const byId = new Map<
+      string,
+      { id: string; name: string; roles: string[]; canInvite: boolean; readsProjects: boolean }
+    >();
     for (const m of session.memberships) {
-      const entry = byId.get(m.workspaceId) ?? { id: m.workspaceId, name: m.workspaceName, roles: [], canInvite: false };
+      const entry =
+        byId.get(m.workspaceId) ?? {
+          id: m.workspaceId,
+          name: m.workspaceName,
+          roles: [],
+          canInvite: false,
+          readsProjects: false,
+        };
       const scope = m.scopeType === 'property' ? `at property ${m.scopeId}` : 'workspace-wide';
       entry.roles.push(`${roleLabel(m.role)} (${scope})`);
       entry.canInvite ||= inviteTargets(m.role).length > 0;
+      entry.readsProjects ||= m.role === 'developer' || m.role === 'client';
       byId.set(m.workspaceId, entry);
     }
     return [...byId.values()];
@@ -130,6 +141,9 @@
         <h2>{workspace.name}</h2>
         <p class="muted">Your role: {workspace.roles.join(' and ')}</p>
       </div>
+      {#if workspace.readsProjects}
+        <a href="/workspaces/{workspace.id}/projects" data-nav>Projects</a>
+      {/if}
     </div>
 
     {#if pending[workspace.id]?.length}

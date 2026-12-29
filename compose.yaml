@@ -1,5 +1,5 @@
-# Variables come from .env; see .env.example and `just setup`.
-
+# Local development stack. The credentials are literal development values;
+# see .env.example for the server settings.
 name: propty
 
 services:
@@ -32,6 +32,31 @@ services:
       timeout: 3s
       retries: 30
 
+  rustfs:
+    image: rustfs/rustfs:1.1.0
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: propty
+      RUSTFS_SECRET_KEY: propty-dev
+      RUSTFS_OBS_LOGGER_LEVEL: info
+      RUSTFS_OBS_LOG_DIRECTORY: /logs
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - rustfs-data:/data
+      - rustfs-logs:/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
 volumes:
   postgres-data:
   redis-data:
+  rustfs-data:
+  rustfs-logs:

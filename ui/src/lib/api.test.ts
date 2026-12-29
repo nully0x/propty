@@ -140,3 +140,318 @@ describe('api client', () => {
     expect(capture.calls[0].init.method).toBe('POST');
   });
 });
+
+const project = {
+  id: 'p1',
+  workspace_id: 'w1',
+  name: 'Lekki Villa',
+  description: 'A duplex',
+  location: 'Plot 7, Lekki',
+  planned_budget: '1250000.00',
+  currency: 'NGN',
+  status: 'in_progress',
+  start_date: '2026-01-15',
+  target_completion_date: '2026-12-15',
+  created_by: 'u1',
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-02T00:00:00Z',
+  milestones_total: 3,
+  milestones_completed: 1,
+};
+
+const milestone = {
+  id: 'm1',
+  project_id: 'p1',
+  title: 'Foundation',
+  description: '',
+  sequence_order: 1,
+  allocated_budget: '25000.00',
+  target_date: '2026-06-15',
+  status: 'completed',
+  completed_at: '2026-06-01T09:00:00Z',
+  created_at: '2026-01-03T00:00:00Z',
+  updated_at: '2026-06-01T09:00:00Z',
+};
+
+const media = {
+  id: 'a1',
+  progress_update_id: 'up1',
+  file_name: 'site.png',
+  content_type: 'image/png',
+  file_size_bytes: 70,
+  created_at: '2026-06-01T09:00:00Z',
+  download_url: '/api/v1/projects/media/a1/download',
+};
+
+const update = {
+  id: 'up1',
+  project_id: 'p1',
+  milestone_id: 'm1',
+  author_user_id: 'u1',
+  title: 'Week 4',
+  body: 'Poured the foundation.',
+  recorded_at: '2026-06-01T09:00:00Z',
+  created_at: '2026-06-01T09:00:00Z',
+  media: [media],
+};
+
+describe('projects api client', () => {
+  it('creates a project with the wire names and keeps the counts', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(201, project, capture);
+
+    const created = await api.projects.createProject('w1', {
+      name: 'Lekki Villa',
+      description: 'A duplex',
+      location: 'Plot 7, Lekki',
+      plannedBudget: '1250000.00',
+      currency: 'NGN',
+      startDate: '2026-01-15',
+      targetCompletionDate: '2026-12-15',
+    });
+
+    expect(capture.calls[0].url).toBe('/api/v1/projects/workspaces/w1');
+    expect(capture.calls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({
+      name: 'Lekki Villa',
+      description: 'A duplex',
+      location: 'Plot 7, Lekki',
+      planned_budget: '1250000.00',
+      currency: 'NGN',
+      start_date: '2026-01-15',
+      target_completion_date: '2026-12-15',
+    });
+    expect(created).toEqual({
+      id: 'p1',
+      workspaceId: 'w1',
+      name: 'Lekki Villa',
+      description: 'A duplex',
+      location: 'Plot 7, Lekki',
+      plannedBudget: '1250000.00',
+      currency: 'NGN',
+      status: 'in_progress',
+      startDate: '2026-01-15',
+      targetCompletionDate: '2026-12-15',
+      createdBy: 'u1',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-02T00:00:00Z',
+      milestonesTotal: 3,
+      milestonesCompleted: 1,
+    });
+  });
+
+  it('leaves optional fields out of a create', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(201, { ...project, description: '', location: null }, capture);
+
+    await api.projects.createProject('w1', {
+      name: 'X',
+      plannedBudget: '1',
+      currency: 'NGN',
+      startDate: '2026-01-15',
+      targetCompletionDate: '2026-12-15',
+    });
+
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({
+      name: 'X',
+      planned_budget: '1',
+      currency: 'NGN',
+      start_date: '2026-01-15',
+      target_completion_date: '2026-12-15',
+    });
+  });
+
+  it('sends only the changed fields of a patch, and null to clear', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, project, capture);
+
+    await api.projects.updateProject('p1', { name: 'Lekki Villas', location: null, plannedBudget: '1500000.50' });
+    await api.projects.updateProject('p1', { status: 'completed' });
+
+    expect(capture.calls[0].url).toBe('/api/v1/projects/p1');
+    expect(capture.calls[0].init.method).toBe('PATCH');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({ name: 'Lekki Villas', location: null, planned_budget: '1500000.50' });
+    expect(JSON.parse(String(capture.calls[1].init.body))).toEqual({ status: 'completed' });
+  });
+
+  it('lists and reads with a GET', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, [project], capture);
+
+    const listed = await api.projects.listProjects('w1');
+    expect(listed[0].id).toBe('p1');
+    expect(capture.calls[0].url).toBe('/api/v1/projects/workspaces/w1');
+    expect(capture.calls[0].init.method).toBe('GET');
+
+    transport(200, project, capture);
+    await api.projects.getProject('p1');
+    expect(capture.calls[1].url).toBe('/api/v1/projects/p1');
+  });
+
+  it('creates and patches a milestone with minor-unit decimal strings', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(201, milestone, capture);
+
+    const created = await api.projects.createMilestone('p1', { title: 'Foundation', allocatedBudget: '25000', targetDate: '2026-06-15' });
+    expect(capture.calls[0].url).toBe('/api/v1/projects/p1/milestones');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({ title: 'Foundation', allocated_budget: '25000', target_date: '2026-06-15' });
+    expect(created).toEqual({
+      id: 'm1',
+      projectId: 'p1',
+      title: 'Foundation',
+      description: '',
+      sequenceOrder: 1,
+      allocatedBudget: '25000.00',
+      targetDate: '2026-06-15',
+      status: 'completed',
+      completedAt: '2026-06-01T09:00:00Z',
+      createdAt: '2026-01-03T00:00:00Z',
+      updatedAt: '2026-06-01T09:00:00Z',
+    });
+
+    transport(200, milestone, capture);
+    await api.projects.updateMilestone('p1', 'm1', { status: 'in_progress', allocatedBudget: null, sequenceOrder: 5 });
+    expect(capture.calls[1].url).toBe('/api/v1/projects/p1/milestones/m1');
+    expect(capture.calls[1].init.method).toBe('PATCH');
+    expect(JSON.parse(String(capture.calls[1].init.body))).toEqual({ status: 'in_progress', allocated_budget: null, sequence_order: 5 });
+  });
+
+  it('lists milestones in the order the server sends them', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, [milestone, { ...milestone, id: 'm2', sequence_order: 2 }], capture);
+
+    const listed = await api.projects.listMilestones('p1');
+    expect(listed.map((m) => m.sequenceOrder)).toEqual([1, 2]);
+    expect(capture.calls[0].url).toBe('/api/v1/projects/p1/milestones');
+  });
+
+  it('posts an update and pages the feed with only the query it was given', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    const page = { items: [update], next_cursor: 'abc' };
+    transport(201, { ...update, media: [] }, capture);
+
+    await api.projects.postUpdate('p1', { title: 'Week 4', body: 'Poured the foundation.', milestoneId: 'm1', recordedAt: '2026-06-01T09:00:00Z' });
+    expect(capture.calls[0].url).toBe('/api/v1/projects/p1/updates');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({
+      title: 'Week 4',
+      body: 'Poured the foundation.',
+      milestone_id: 'm1',
+      recorded_at: '2026-06-01T09:00:00Z',
+    });
+
+    transport(200, page, capture);
+    const first = await api.projects.listUpdates('p1', { limit: 20 });
+    expect(capture.calls[1].url).toBe('/api/v1/projects/p1/updates?limit=20');
+    expect(first.items[0].media[0].downloadUrl).toBe('/api/v1/projects/media/a1/download');
+    expect(first.nextCursor).toBe('abc');
+
+    transport(200, { items: [], next_cursor: null }, capture);
+    const rest = await api.projects.listUpdates('p1', { limit: 20, cursor: 'abc', milestoneId: 'm1' });
+    expect(capture.calls[2].url).toBe('/api/v1/projects/p1/updates?limit=20&cursor=abc&milestone_id=m1');
+    expect(rest.nextCursor).toBeNull();
+
+    transport(200, page, capture);
+    await api.projects.listUpdates('p1', {});
+    expect(capture.calls[3].url).toBe('/api/v1/projects/p1/updates');
+  });
+
+  it('uploads a file as multipart with one part named file and no JSON header', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify(media), { status: 201 });
+    });
+    const file = new File([new Uint8Array([0x89, 0x50])], 'site.png', { type: 'image/png' });
+
+    const stored = await api.projects.uploadMedia('p1', 'up1', file);
+
+    expect(capture.calls[0].url).toBe('/api/v1/projects/p1/updates/up1/media');
+    expect(capture.calls[0].init.method).toBe('POST');
+    const headers = new Headers(capture.calls[0].init.headers);
+    expect(headers.has('content-type')).toBe(false);
+    const body = capture.calls[0].init.body as FormData;
+    expect(body).toBeInstanceOf(FormData);
+    expect([...body.keys()]).toEqual(['file']);
+    expect(((body.get('file')) as File).name).toBe('site.png');
+    expect(stored.fileName).toBe('site.png');
+  });
+
+  it('refuses a response of the wrong shape', async () => {
+    transport(200, { token: 'tok' }, { calls: [] });
+    const error = (await api.projects.getProject('p1').catch((e: unknown) => e)) as ApiError;
+    expect(error.code).toBe('bad_response');
+
+    transport(409, { error: { code: 'conflict', message: 'project is completed' } }, { calls: [] });
+    const conflict = (await api.projects.createMilestone('p1', { title: 'x' }).catch((e: unknown) => e)) as ApiError;
+    expect(conflict.status).toBe(409);
+    expect(conflict.message).toBe('project is completed');
+  });
+});
+
+describe('the ui reaches the three later features', () => {
+  it('posts an update and its files in one multipart request', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify(update), { status: 201 });
+    });
+    const site = new File([new Uint8Array([0x89, 0x50])], 'site.png', { type: 'image/png' });
+    const plan = new File([new Uint8Array([0x25])], 'plan.pdf', { type: 'application/pdf' });
+
+    const posted = await api.projects.postUpdate(
+      'p1',
+      { title: 'Week 5', body: 'Ring beam poured.', milestoneId: 'm1' },
+      [site, plan],
+    );
+
+    expect(capture.calls).toHaveLength(1);
+    expect(capture.calls[0].url).toBe('/api/v1/projects/p1/updates');
+    expect(capture.calls[0].init.method).toBe('POST');
+    expect(new Headers(capture.calls[0].init.headers).has('content-type')).toBe(false);
+    const body = capture.calls[0].init.body as FormData;
+    expect([...body.keys()]).toEqual(['update', 'file', 'file']);
+    const updatePart = body.get('update') as File;
+    expect(updatePart.type).toBe('application/json');
+    expect(JSON.parse(await updatePart.text())).toEqual({
+      title: 'Week 5',
+      body: 'Ring beam poured.',
+      milestone_id: 'm1',
+    });
+    expect((body.getAll('file') as File[]).map((file) => [file.name, file.type])).toEqual([
+      ['site.png', 'image/png'],
+      ['plan.pdf', 'application/pdf'],
+    ]);
+    expect(posted.media[0].id).toBe('a1');
+  });
+
+  it('posts an update without files as JSON', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(201, { ...update, media: [] }, capture);
+
+    await api.projects.postUpdate('p1', { title: 'Week 5', body: 'No photos today.' });
+
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({ title: 'Week 5', body: 'No photos today.' });
+  });
+
+  it('sends a new order as the whole list with PUT', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, [milestone], capture);
+
+    const listed = await api.projects.reorderMilestones('p1', ['m2', 'm1', 'm3']);
+
+    expect(capture.calls[0].url).toBe('/api/v1/projects/p1/milestones/order');
+    expect(capture.calls[0].init.method).toBe('PUT');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({ milestone_ids: ['m2', 'm1', 'm3'] });
+    expect(listed[0].id).toBe('m1');
+  });
+
+  it('deletes an attachment with DELETE and returns nothing on a 204', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(204, null, capture);
+
+    await api.projects.deleteMedia('a1');
+
+    expect(capture.calls[0].url).toBe('/api/v1/projects/media/a1');
+    expect(capture.calls[0].init.method).toBe('DELETE');
+  });
+});

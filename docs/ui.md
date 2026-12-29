@@ -25,9 +25,12 @@ shell: the top bar, then one page.
 | `/login`   | Sign in                   | `Login.svelte`         | always                   |
 | `/accept`  | Accept an invitation      | `AcceptInvite.svelte`  | `?token=` in the link    |
 | `/account` | Profile, theme, workspaces | `Account.svelte`      | signed in                |
+| `/workspaces/{id}/projects` | The projects of a workspace | `Projects.svelte` | a developer or a client of the workspace |
+| `/projects/{id}` | One project: overview, milestones, site feed | `Project.svelte` | a developer or a client of its workspace |
 
 Every other path shows the home page. The server serves the entry page for
-every path that is not an asset, so a deep link works after a reload.
+every path that is not an asset, so a deep link works after a reload. A
+link with `data-nav` stays inside the app; the shell handles the click.
 
 ## Shell
 
@@ -94,10 +97,12 @@ component.
 | `--patina-wash`| `#e6f1ee`                   | `#15302c`                  | info alert                        |
 | `--brick`      | `#a8432f`                   | `#e8806c`                  | errors, revoke                    |
 | `--brick-wash` | `#f7e9e5`                   | `#3a1f19`                  | error alert                       |
-| `--brass`      | `#8a6a1f`                   | `#d4b25a`                  | "due", reserved for later slices  |
-| `--brass-wash` | `#f6efd9`                   | `#3a3119`                  | reserved                          |
+| `--brass`      | `#8a6a1f`                   | `#d4b25a`                  | the "on hold" badge border        |
+| `--brass-wash` | `#f6efd9`                   | `#3a3119`                  | the "on hold" badge               |
 
 `--patina` is the only accent. A view has one primary button.
+- On the project page a client sees no form and no button that changes
+  anything. The server answers 403 to a write; the page does not offer one.
 
 ### Type
 
@@ -208,6 +213,17 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.alert`       | a message bar; add `.alert-error` or `.alert-info`         |
 | `.btn-block`   | makes a button fill the width                              |
 | `.sr-only`     | text for a screen reader only                              |
+| `.row`         | a line with space between its ends: a title and a badge, or two buttons |
+| `.actions`     | buttons that belong to one item and wrap together              |
+| `.badge`       | a status pill; add `.badge-in_progress`, `.badge-completed`, `.badge-on_hold`, or `.badge-archived` |
+| `.tabs` / `.tab` | a tab list; the selected tab has `aria-selected="true"`    |
+| `.grid`        | a list of cards that wraps from one to three across        |
+| `.project`     | a `.card` that is a link, for the project list            |
+| `.progress`    | a progress bar with one `span` whose `width` is a percentage |
+| `.milestones` / `.milestone` | an ordered list of milestone rows with a number |
+| `.post`        | the form that posts a site update, inside a card           |
+| `.timeline` / `.entry` | the site feed: a line on the left, one entry per update |
+| `.thumbs` / `.thumb` | inline photos of an update, square and cropped      |
 
 ### Example: a page
 

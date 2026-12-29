@@ -109,18 +109,156 @@ pub struct Money {
     pub currency: Currency,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectStatus {
+    Planning,
+    InProgress,
+    OnHold,
+    Completed,
+    Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MilestoneStatus {
+    NotStarted,
+    InProgress,
+    Completed,
+}
+
+impl ProjectStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectStatus::Planning => "planning",
+            ProjectStatus::InProgress => "in_progress",
+            ProjectStatus::OnHold => "on_hold",
+            ProjectStatus::Completed => "completed",
+            ProjectStatus::Archived => "archived",
+        }
+    }
+
+    pub const ALL: [ProjectStatus; 5] = [
+        ProjectStatus::Planning,
+        ProjectStatus::InProgress,
+        ProjectStatus::OnHold,
+        ProjectStatus::Completed,
+        ProjectStatus::Archived,
+    ];
+
+    /// A completed or archived project is a read-only record.
+    pub fn is_locked(self) -> bool {
+        matches!(self, ProjectStatus::Completed | ProjectStatus::Archived)
+    }
+}
+
+impl MilestoneStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MilestoneStatus::NotStarted => "not_started",
+            MilestoneStatus::InProgress => "in_progress",
+            MilestoneStatus::Completed => "completed",
+        }
+    }
+
+    pub const ALL: [MilestoneStatus; 3] = [
+        MilestoneStatus::NotStarted,
+        MilestoneStatus::InProgress,
+        MilestoneStatus::Completed,
+    ];
+}
+
+impl FromStr for ProjectStatus {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        ProjectStatus::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+impl FromStr for MilestoneStatus {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        MilestoneStatus::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum MoneyError {
     MixedCurrencies,
     Overflow,
+    InvalidAmount,
+    OutOfRange,
 }
 
 impl Money {
+    /// The most a numeric(15,2) column holds, in minor units.
+    pub const MAX_MINOR_UNITS: i64 = 999_999_999_999_999;
+
     pub fn new(minor_units: i64, currency: Currency) -> Self {
         Money {
             minor_units,
             currency,
         }
+    }
+
+    pub fn is_negative(&self) -> bool {
+        self.minor_units < 0
+    }
+
+    /// Minor units from a decimal string such as `"1234"`, `"1234.5"`,
+    /// or `"-1234.50"`. The whole part is required. No exponent, no
+    /// separators, at most two fraction digits, and at most thirteen
+    /// integer digits.
+    pub fn parse_minor_units(text: &str) -> Result<i64, MoneyError> {
+        let text = text.trim();
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (whole, fraction) = match digits.split_once('.') {
+            Some((whole, fraction)) if !fraction.is_empty() => (whole, fraction),
+            Some(_) => return Err(MoneyError::InvalidAmount),
+            None => (digits, ""),
+        };
+        let valid = !whole.is_empty();
+        if !valid
+            || fraction.len() > 2
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return Err(MoneyError::InvalidAmount);
+        }
+        if whole.len() > 13 {
+            return Err(MoneyError::OutOfRange);
+        }
+
+        let mut minor_units: i64 = 0;
+        for digit in whole.bytes().chain(fraction.bytes()) {
+            minor_units = minor_units * 10 + i64::from(digit - b'0');
+        }
+        // One fraction digit is tens of minor units; none is a whole amount.
+        for _ in fraction.len()..2 {
+            minor_units *= 10;
+        }
+        Ok(if negative { -minor_units } else { minor_units })
+    }
+
+    /// The decimal string of `minor_units`, always with two fraction
+    /// digits, the inverse of `parse_minor_units`.
+    pub fn format_minor_units(minor_units: i64) -> String {
+        let sign = if minor_units < 0 { "-" } else { "" };
+        let absolute = minor_units.unsigned_abs();
+        format!("{sign}{}.{:02}", absolute / 100, absolute % 100)
     }
 
     /// `None` when the currencies differ or the sum overflows.
@@ -170,6 +308,131 @@ mod tests {
         for bad in ["ngn", "NG", "NGXX", "N1G", ""] {
             assert!(bad.parse::<Currency>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn project_and_milestone_statuses_round_trip_through_their_wire_names() {
+        for status in ProjectStatus::ALL {
+            assert_eq!(status.as_str().parse::<ProjectStatus>(), Ok(status));
+        }
+        for status in MilestoneStatus::ALL {
+            assert_eq!(status.as_str().parse::<MilestoneStatus>(), Ok(status));
+        }
+        assert_eq!(ProjectStatus::InProgress.as_str(), "in_progress");
+        assert_eq!(MilestoneStatus::NotStarted.as_str(), "not_started");
+        assert!("IN_PROGRESS".parse::<ProjectStatus>().is_err());
+        assert!("done".parse::<MilestoneStatus>().is_err());
+        assert!("".parse::<ProjectStatus>().is_err());
+    }
+
+    #[test]
+    fn only_completed_and_archived_projects_are_locked() {
+        for status in [
+            ProjectStatus::Planning,
+            ProjectStatus::InProgress,
+            ProjectStatus::OnHold,
+        ] {
+            assert!(!status.is_locked(), "{status:?}");
+        }
+        for status in [ProjectStatus::Completed, ProjectStatus::Archived] {
+            assert!(status.is_locked(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn minor_units_parse_from_a_decimal_string() {
+        let cases = [
+            ("0", 0),
+            (" 12 ", 1200),
+            ("1234.5", 123450),
+            ("1234.50", 123450),
+            ("0.99", 99),
+            ("-0.05", -5),
+            ("-0", 0),
+            ("9999999999999.99", Money::MAX_MINOR_UNITS),
+        ];
+        for (text, want) in cases {
+            assert_eq!(Money::parse_minor_units(text), Ok(want), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn minor_units_refuse_every_other_shape() {
+        let invalid = [
+            "",
+            "  ",
+            "-",
+            "+1",
+            "1,000",
+            "1 000",
+            "1.234",
+            "1..2",
+            ".",
+            "1.",
+            ".99",
+            "-.5",
+            "1e3",
+            "0x10",
+            "１２",
+            "12\u{a0}34",
+            "NaN",
+            "1-2",
+            "--1",
+            "1.2.3",
+        ];
+        for text in invalid {
+            assert_eq!(
+                Money::parse_minor_units(text),
+                Err(MoneyError::InvalidAmount),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            Money::parse_minor_units("10000000000000.00"),
+            Err(MoneyError::OutOfRange),
+            "fourteen integer digits overflow the column"
+        );
+        assert_eq!(
+            Money::parse_minor_units("-10000000000000.00"),
+            Err(MoneyError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn minor_units_format_with_two_fraction_digits_and_round_trip() {
+        let cases = [
+            (0, "0.00"),
+            (1200, "12.00"),
+            (123450, "1234.50"),
+            (99, "0.99"),
+            (-5, "-0.05"),
+        ];
+        for (minor_units, want) in cases {
+            assert_eq!(
+                Money::format_minor_units(minor_units),
+                want,
+                "{minor_units}"
+            );
+        }
+        for minor_units in [
+            -Money::MAX_MINOR_UNITS,
+            -1,
+            0,
+            1,
+            Money::MAX_MINOR_UNITS,
+            9_876_543_210_987,
+        ] {
+            let text = Money::format_minor_units(minor_units);
+            assert_eq!(Money::parse_minor_units(&text), Ok(minor_units), "{text}");
+        }
+    }
+
+    #[test]
+    fn money_knows_when_it_is_negative() {
+        let ngn = "NGN".parse::<Currency>().expect("valid");
+        assert!(!Money::new(0, ngn.clone()).is_negative());
+        assert!(!Money::new(1, ngn.clone()).is_negative());
+        assert!(Money::new(-1, ngn).is_negative());
     }
 
     #[test]

@@ -7,8 +7,11 @@ rust-version.workspace = true
 [dependencies]
 propty-core.workspace = true
 propty-identity.workspace = true
+propty-http.workspace = true
+propty-projects.workspace = true
 
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
@@ -22,6 +25,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
+propty-projects = { workspace = true, features = ["testing"] }
 propty-identity = { workspace = true, features = ["testing"] }
 tower.workspace = true
 

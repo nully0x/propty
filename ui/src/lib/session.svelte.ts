@@ -1,4 +1,5 @@
 import { ApiError, api, type Membership, type Session, type UserProfile } from './api';
+import type { Role } from './invite';
 
 export const session = $state<{
   user: UserProfile | null;
@@ -31,4 +32,15 @@ export async function signOut(): Promise<void> {
   await api.logout();
   session.user = null;
   session.memberships = [];
+}
+
+/** The role the user holds in a workspace, or null outside it. */
+export function roleIn(workspaceId: string): Role | null {
+  const roles = session.memberships.filter((m) => m.workspaceId === workspaceId).map((m) => m.role);
+  if (roles.includes('developer')) return 'developer';
+  return roles[0] ?? null;
+}
+
+export function workspaceName(workspaceId: string): string | null {
+  return session.memberships.find((m) => m.workspaceId === workspaceId)?.workspaceName ?? null;
 }

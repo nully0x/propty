@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError } from './lib/api';
+  import { ApiError, failure } from './lib/api';
   import Mark from './lib/ui/Mark.svelte';
   import Button from './lib/ui/Button.svelte';
   import { current, navigate } from './lib/router';
@@ -9,6 +9,8 @@
   import Account from './pages/Account.svelte';
   import Home from './pages/Home.svelte';
   import Login from './pages/Login.svelte';
+  import Project from './pages/Project.svelte';
+  import Projects from './pages/Projects.svelte';
   import SignUp from './pages/SignUp.svelte';
 
   let route = $state(current());
@@ -18,6 +20,7 @@
     route.name === 'signup' || route.name === 'login' || route.name === 'accept',
   );
 
+  // Every link marked data-nav stays inside the app.
   function follow(event: MouseEvent) {
     const link = (event.target as Element).closest('a[data-nav]');
     if (!link) {
@@ -32,9 +35,7 @@
     try {
       await loadSession();
     } catch (error) {
-      loadError = error instanceof ApiError && error.status !== 0
-        ? error.message
-        : 'The server did not answer.';
+      loadError = failure(error, 'The server did not answer.');
     }
   }
 
@@ -47,20 +48,21 @@
     window.addEventListener('navigated', () => {
       route = current();
     });
+    document.addEventListener('click', follow);
     load();
   });
 </script>
 
 <header class="bar">
-  <a href="/" data-nav class="brand" onclick={follow}><Mark />propty</a>
+  <a href="/" data-nav class="brand"><Mark />propty</a>
   <nav>
     {#if session.user}
-      <a href="/" data-nav onclick={follow}>Home</a>
-      <a href="/account" data-nav onclick={follow}>Account</a>
+      <a href="/" data-nav>Home</a>
+      <a href="/account" data-nav>Account</a>
       <span class="who">{session.user.email}</span>
       <Button size="small" onclick={leave}>Sign out</Button>
     {:else}
-      <a href="/login" data-nav onclick={follow}>Sign in</a>
+      <a href="/login" data-nav>Sign in</a>
       <Button size="small" variant="primary" onclick={() => navigate('/signup')}>Sign up</Button>
     {/if}
   </nav>
@@ -85,12 +87,16 @@
       <h1>Welcome</h1>
       <p class="muted">Sign in to see your workspaces, or create an account to start one.</p>
       <div class="stack">
-        <a href="/login" data-nav onclick={follow}>Sign in</a>
-        <a href="/signup" data-nav onclick={follow}>Sign up</a>
+        <a href="/login" data-nav>Sign in</a>
+        <a href="/signup" data-nav>Sign up</a>
       </div>
     </section>
   {:else if route.name === 'account'}
     <Account />
+  {:else if route.name === 'projects'}
+    <Projects workspaceId={route.workspaceId} />
+  {:else if route.name === 'project'}
+    <Project projectId={route.projectId} />
   {:else}
     <Home />
   {/if}

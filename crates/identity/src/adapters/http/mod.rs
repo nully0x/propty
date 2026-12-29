@@ -5,7 +5,6 @@ mod routes;
 
 use axum::Extension;
 
-pub use dto::error_response;
 pub use routes::router;
 
 /// Cookie attributes that depend on the deployment.

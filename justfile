@@ -1,22 +1,22 @@
 # install the ui dependencies
 ui-install:
-    npm --prefix ui install
+    yarn --cwd ui install
 
 # svelte-check and tsc
 ui-check:
-    npm --prefix ui run check
+    yarn --cwd ui run check
 
 # vitest
 ui-test:
-    npm --prefix ui run test
+    yarn --cwd ui run test
 
 # write ui/dist; the server embeds it
 ui-build:
-    npm --prefix ui run build
+    yarn --cwd ui run build
 
 # vite dev server on :5173; proxies /api to :4000
 dev-ui:
-    npm --prefix ui run dev
+    yarn --cwd ui run dev
 
 # debug server; extra flags go to the server, e.g. just dev --host 0.0.0.0
 dev *args:

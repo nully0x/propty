@@ -22,6 +22,9 @@ adapters  ──▶  service  ──▶  domain  ──▶  core
 - `adapters` is the only place that names a framework.
 - `crates/server` is the only crate that builds concrete adapters and hands
   them to services. It is the composition root.
+- `crates/http` is the one crate below `server` that two modules share. It
+  renders the error contract and owns the extractors, so no module has its
+  own copy of either.
 
 A test enforces the first two rules
 (`crates/identity/tests/architecture.rs`). It fails the build when a framework
@@ -35,7 +38,8 @@ crates/core/        ids.rs      typed ids: UserId, WorkspaceId, ProjectId, Trans
                     types.rs    Role, ScopeType, Currency, Money
                     error.rs    AppError, with the status, code, and message the client sees
 crates/identity/    Slice 01: auth, workspaces, roles, scoped invitations
-crates/projects/    Slice 02: projects, milestones, site logs      (reserved)
+crates/projects/    Slice 02: projects, milestones, progress updates with media
+crates/http/        the HTTP contract every module shares: error body, Json, Path, Query, the session token
 crates/ledger/      Slice 03 and 04: dual-signoff ledger, budget rollup (reserved)
 crates/assets/      Slice 05: handover vault and completed units   (reserved)
 crates/leasing/     Slice 06: tenants, leases, rent, maintenance   (reserved)
@@ -56,6 +60,7 @@ src/adapters/       crypto/      Argon2 hashing, random tokens
                     postgres/    one file per repository, all over one transaction
                     http/        routes.rs (wiring), handlers.rs (translation),
                                  dto.rs (wire contracts), extractors.rs
+                    storage/     LocalDisk (a folder), S3 (an S3-compatible bucket)
 ```
 
 ### Domain
@@ -102,9 +107,14 @@ the ports, and commits. It never sees a row, a request, or a response.
 
 ## Across crates
 
-- A domain crate never queries another domain crate's tables. When two
-  modules must cooperate, `server` composes them, or a service receives a
-  narrow inbound port of the other module.
+- A domain crate never queries another domain crate's tables and never
+  depends on another domain crate. When two modules must cooperate, the
+  consumer defines a narrow port and `server` fills it from the other
+  module's inbound port. `projects` needs two things from identity: the
+  roles a user holds in a workspace (`WorkspaceAccessPort`) and the user
+  behind a session token (`SessionResolver`). `server/src/access.rs`
+  implements both over `IdentityUseCases`. A test in `crates/projects`
+  fails when the crate names identity anywhere.
 - Each slice adds its own migration file (`0001_identity_init.sql`,
   `0002_projects_init.sql`, …). Migrations are embedded at compile time and
   run at startup, before the listener binds.
@@ -116,7 +126,8 @@ the ports, and commits. It never sees a row, a request, or a response.
 
 `crates/server` reads the environment (`config.rs`), connects the pool and
 runs the migrations (`main.rs`), builds the adapters, injects them into the
-services, and stores the use cases in `AppState` (`state.rs`). The router
+services, fills the ports between modules (`access.rs`), and stores the use
+cases in `AppState` (`state.rs`). The router
 mounts each module's routing table under `/api/v1/<module>` and attaches the
 static asset handler (`static_assets.rs`) as the fallback. Nothing else in
 the workspace knows a concrete adapter type.
@@ -139,7 +150,9 @@ accept outcomes, the revoke permissions, the validation errors.
 ## Adding a slice
 
 1. Create the crate with `domain/`, `ports/`, `service/`, and `adapters/`,
-   and mirror `identity`.
+   and mirror `identity`. The `http` adapter takes `Json`, `Path`, `Query`,
+   `Rejection`, and `token_from` from `propty-http`; it writes its own
+   `CurrentUser` over a session port.
 2. Add the ids and types the slice needs to `core`.
 3. Add the migration as the next numbered file.
 4. Write the domain tests, then the domain. Write the service tests over an

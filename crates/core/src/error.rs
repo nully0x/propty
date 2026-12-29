@@ -16,6 +16,8 @@ pub enum AppError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    PayloadTooLarge(String),
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
 }
@@ -32,6 +34,7 @@ impl AppError {
             AppError::Forbidden => (403, "forbidden", "forbidden".into()),
             AppError::NotFound(what) => (404, "not_found", format!("{what} not found")),
             AppError::Conflict(message) => (409, "conflict", message.clone()),
+            AppError::PayloadTooLarge(message) => (413, "payload_too_large", message.clone()),
             AppError::Internal(_) => (500, "internal_error", INTERNAL_MESSAGE.into()),
         }
     }
@@ -79,6 +82,12 @@ mod tests {
                 409,
                 "conflict",
                 "already a member",
+            ),
+            (
+                AppError::PayloadTooLarge("file is above 10 MiB".into()),
+                413,
+                "payload_too_large",
+                "file is above 10 MiB",
             ),
         ];
         for (error, status, code, message) in cases {

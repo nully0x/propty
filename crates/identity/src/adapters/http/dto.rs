@@ -1,8 +1,5 @@
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use propty_core::{AppError, Role, ScopeType};
+use propty_core::{Role, ScopeType};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -93,17 +90,6 @@ pub struct CreatedInvitationResponse {
     pub token: String,
 }
 
-#[derive(Serialize)]
-pub struct ErrorBody {
-    pub error: ErrorDetail,
-}
-
-#[derive(Serialize)]
-pub struct ErrorDetail {
-    pub code: &'static str,
-    pub message: String,
-}
-
 impl From<UserProfile> for UserProfileResponse {
     fn from(user: UserProfile) -> Self {
         UserProfileResponse {
@@ -178,21 +164,4 @@ impl From<CreatedInvitation> for CreatedInvitationResponse {
             token: created.token,
         }
     }
-}
-
-/// An error in the wire contract. A 500 never carries its cause; that goes
-/// to the log.
-pub fn error_response(error: AppError) -> Response {
-    let (status, code, message) = error.parts();
-    if status == StatusCode::INTERNAL_SERVER_ERROR.as_u16() {
-        tracing::error!(error = ?error, "request failed");
-    }
-    let status = StatusCode::from_u16(status).expect("the error table holds valid status codes");
-    (
-        status,
-        Json(ErrorBody {
-            error: ErrorDetail { code, message },
-        }),
-    )
-        .into_response()
 }

@@ -93,6 +93,17 @@ pub struct MediaDownload {
     pub bytes: Vec<u8>,
 }
 
+/// Narrow project lookups for another module's bridge; no caller check.
+#[async_trait]
+pub trait ProjectDirectory: Send + Sync {
+    async fn project_workspace(&self, project: ProjectId) -> Result<Option<WorkspaceId>, AppError>;
+    async fn milestone_in_project(
+        &self,
+        project: ProjectId,
+        milestone: MilestoneId,
+    ) -> Result<bool, AppError>;
+}
+
 /// What the delivery layer may ask of the projects module.
 #[async_trait]
 pub trait ProjectsUseCases: Send + Sync {

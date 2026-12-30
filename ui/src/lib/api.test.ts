@@ -455,3 +455,205 @@ describe('the ui reaches the three later features', () => {
     expect(capture.calls[0].init.method).toBe('DELETE');
   });
 });
+
+const proof = {
+  file_name: 'receipt.png',
+  content_type: 'image/png',
+  file_size_bytes: 70,
+  download_url: '/api/v1/ledger/transactions/tx1/proof',
+};
+
+const transaction = {
+  id: 'tx1',
+  workspace_id: 'w1',
+  scope_type: 'project',
+  scope_id: 'p1',
+  milestone_id: 'm1',
+  amount: '500000.00',
+  currency: 'NGN',
+  direction: 'payment_in',
+  payment_reference: 'BANK-REF-1',
+  description: 'First transfer',
+  paid_at: '2026-03-01',
+  proof,
+  status: 'pending',
+  created_by_user_id: 'u1',
+  created_by_role: 'client',
+  acknowledged_by_user_id: null,
+  acknowledged_by_role: null,
+  acknowledged_at: null,
+  dispute_reason: null,
+  created_at: '2026-03-01T09:00:00Z',
+  updated_at: '2026-03-01T09:00:00Z',
+};
+
+const ledgerEvent = {
+  id: 'ev1',
+  transaction_id: 'tx1',
+  event_type: 'created',
+  actor_user_id: 'u1',
+  actor_role: 'client',
+  note: null,
+  created_at: '2026-03-01T09:00:00Z',
+};
+
+describe('ledger api client', () => {
+  it('logs a transaction as JSON with the wire names', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(201, transaction, capture);
+
+    const created = await api.ledger.logTransaction('p1', {
+      amount: '500000.00',
+      currency: 'NGN',
+      direction: 'payment_in',
+      paymentReference: 'BANK-REF-1',
+      description: 'First transfer',
+      paidAt: '2026-03-01',
+      milestoneId: 'm1',
+    });
+
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/transactions');
+    expect(capture.calls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({
+      amount: '500000.00',
+      currency: 'NGN',
+      direction: 'payment_in',
+      payment_reference: 'BANK-REF-1',
+      description: 'First transfer',
+      paid_at: '2026-03-01',
+      milestone_id: 'm1',
+    });
+    expect(created).toEqual({
+      id: 'tx1',
+      workspaceId: 'w1',
+      scopeType: 'project',
+      scopeId: 'p1',
+      milestoneId: 'm1',
+      amount: '500000.00',
+      currency: 'NGN',
+      direction: 'payment_in',
+      paymentReference: 'BANK-REF-1',
+      description: 'First transfer',
+      paidAt: '2026-03-01',
+      proof: { fileName: 'receipt.png', contentType: 'image/png', fileSizeBytes: 70, downloadUrl: '/api/v1/ledger/transactions/tx1/proof' },
+      status: 'pending',
+      createdByUserId: 'u1',
+      createdByRole: 'client',
+      acknowledgedByUserId: null,
+      acknowledgedByRole: null,
+      acknowledgedAt: null,
+      disputeReason: null,
+      createdAt: '2026-03-01T09:00:00Z',
+      updatedAt: '2026-03-01T09:00:00Z',
+    });
+  });
+
+  it('logs a transaction with a proof as one multipart request', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify(transaction), { status: 201 });
+    });
+    const receipt = new File([new Uint8Array([0x89, 0x50])], 'receipt.png', { type: 'image/png' });
+
+    await api.ledger.logTransaction(
+      'p1',
+      { amount: '500000.00', currency: 'NGN', direction: 'payment_in', paymentReference: 'BANK-REF-1', paidAt: '2026-03-01' },
+      receipt,
+    );
+
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/transactions');
+    expect(capture.calls[0].init.method).toBe('POST');
+    expect(new Headers(capture.calls[0].init.headers).has('content-type')).toBe(false);
+    const body = capture.calls[0].init.body as FormData;
+    expect([...body.keys()]).toEqual(['transaction', 'proof']);
+    const fields = body.get('transaction') as File;
+    expect(fields.type).toBe('application/json');
+    expect(JSON.parse(await fields.text())).toEqual({
+      amount: '500000.00',
+      currency: 'NGN',
+      direction: 'payment_in',
+      payment_reference: 'BANK-REF-1',
+      paid_at: '2026-03-01',
+    });
+    expect(((body.get('proof')) as File).name).toBe('receipt.png');
+  });
+
+  it('lists with filters and a cursor, and reads the detail with its events', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, { items: [transaction], next_cursor: 'abc' }, capture);
+
+    const page = await api.ledger.listTransactions('p1', { status: 'pending', direction: 'payment_in', milestoneId: 'm1', limit: 20, cursor: 'abc' });
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/transactions?status=pending&milestone_id=m1&direction=payment_in&limit=20&cursor=abc');
+    expect(page.items[0].id).toBe('tx1');
+    expect(page.nextCursor).toBe('abc');
+
+    transport(200, { ...transaction, status: 'verified', events: [ledgerEvent] }, capture);
+    const detail = await api.ledger.getTransaction('tx1');
+    expect(capture.calls[1].url).toBe('/api/v1/ledger/transactions/tx1');
+    expect(detail.status).toBe('verified');
+    expect(detail.events[0]).toEqual({
+      id: 'ev1',
+      transactionId: 'tx1',
+      eventType: 'created',
+      actorUserId: 'u1',
+      actorRole: 'client',
+      note: null,
+      createdAt: '2026-03-01T09:00:00Z',
+    });
+  });
+
+  it('verifies, disputes, resubmits, and voids with the right methods and bodies', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, transaction, capture);
+
+    await api.ledger.verifyTransaction('tx1');
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/transactions/tx1/verify');
+    expect(capture.calls[0].init.method).toBe('POST');
+
+    await api.ledger.disputeTransaction('tx1', 'wrong reference');
+    expect(capture.calls[1].url).toBe('/api/v1/ledger/transactions/tx1/dispute');
+    expect(capture.calls[1].init.method).toBe('POST');
+    expect(JSON.parse(String(capture.calls[1].init.body))).toEqual({ reason: 'wrong reference' });
+
+    await api.ledger.resubmitTransaction('tx1', { amount: '650000.00', paymentReference: 'BANK-REF-2', paidAt: '2026-03-02' });
+    expect(capture.calls[2].url).toBe('/api/v1/ledger/transactions/tx1/resubmit');
+    expect(capture.calls[2].init.method).toBe('PATCH');
+    expect(JSON.parse(String(capture.calls[2].init.body))).toEqual({
+      amount: '650000.00',
+      payment_reference: 'BANK-REF-2',
+      paid_at: '2026-03-02',
+    });
+
+    transport(200, transaction, capture);
+    await api.ledger.voidTransaction('tx1');
+    expect(capture.calls[3].url).toBe('/api/v1/ledger/transactions/tx1/void');
+    expect(capture.calls[3].init.method).toBe('POST');
+  });
+
+  it('resubmits with a new proof as multipart', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify({ ...transaction, status: 'pending' }), { status: 200 });
+    });
+    const receipt = new File([new Uint8Array([0x25, 0x50])], 'plan.pdf', { type: 'application/pdf' });
+
+    await api.ledger.resubmitTransaction('tx1', { paymentReference: 'BANK-REF-3' }, receipt);
+
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/transactions/tx1/resubmit');
+    expect(capture.calls[0].init.method).toBe('PATCH');
+    const body = capture.calls[0].init.body as FormData;
+    expect([...body.keys()]).toEqual(['resubmit', 'proof']);
+    expect(JSON.parse(await ((body.get('resubmit')) as File).text())).toEqual({ payment_reference: 'BANK-REF-3' });
+    expect(((body.get('proof')) as File).name).toBe('plan.pdf');
+  });
+
+  it('turns a dispute conflict into an ApiError', async () => {
+    transport(409, { error: { code: 'conflict', message: 'the creator cannot verify their own transaction' } }, { calls: [] });
+    const error = (await api.ledger.verifyTransaction('tx1').catch((e: unknown) => e)) as ApiError;
+    expect(error.status).toBe(409);
+    expect(error.code).toBe('conflict');
+    expect(error.message).toBe('the creator cannot verify their own transaction');
+  });
+});

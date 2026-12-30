@@ -8,7 +8,7 @@ use s3::region::Region;
 use s3::{Bucket, BucketConfiguration};
 
 use super::check_key;
-use crate::ports::outbound::StoragePort;
+use crate::StoragePort;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 

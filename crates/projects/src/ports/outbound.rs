@@ -95,13 +95,7 @@ pub trait MediaRepository: Send + Sync {
 }
 
 /// Where the files live. A key is the attachment id, never a user's text.
-#[async_trait]
-pub trait StoragePort: Send + Sync {
-    async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), AppError>;
-    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError>;
-    /// Absent is not an error.
-    async fn delete(&self, key: &str) -> Result<(), AppError>;
-}
+pub use propty_storage::StoragePort;
 
 #[async_trait]
 pub trait Transactor: Send + Sync {

@@ -10,5 +10,6 @@
   - [00: Workspace and single-binary skeleton](checkpoints/00-workspace-skeleton.md)
   - [01: Identity](checkpoints/01-identity.md)
   - [02: Projects, milestones, and site updates](checkpoints/02-projects.md)
+  - [03: Two-way payment ledger](checkpoints/03-ledger.md)
 
 The [README](../README.md) covers how to configure, run, and verify the project.

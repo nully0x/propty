@@ -403,7 +403,123 @@ ROUTES
     || { echo "FAIL a logged-out session must get 401: $out"; failures=$((failures + 1)); }
 }
 
+ledger() {
+  local stamp="$(date +%s%N)" password='correct horse battery staple'
+  local email="e2e-ledger-dev-$stamp@example.com" client_email="e2e-ledger-client-$stamp@example.com"
+  local other_email="e2e-ledger-other-$stamp@example.com"
+  local papi="$base/api/v1/projects" api="$base/api/v1/ledger" idapi="$base/api/v1/identity"
+  local out code body token workspace project milestone client_token outsider_token
+  local tx photo
+
+  out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$email\",\"password\":\"$password\",\"full_name\":\"E2E Ledger Dev\",\"workspace_name\":\"E2E Ledger Homes\",\"starting_role\":\"developer\"}" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  token=$(json_field "$body" token); workspace=$(json_field "$(grep -oE '"memberships":\[.*' <<<"$body" | head -1)" workspace_id)
+  if [ "$code" != "201" ] || [ -z "$token" ] || [ -z "$workspace" ]; then
+    echo "FAIL ledger register ($code): $body"; failures=$((failures + 1)); return
+  fi
+
+  project=$(authed POST "$papi/workspaces/$workspace" "$token" '{"name":"Ledger Villa","planned_budget":"1000000.00","currency":"NGN","start_date":"2026-03-01","target_completion_date":"2026-12-15"}' | head -n -1 | grep -oE '"id":"[^"]+"' | head -1 | cut -d'"' -f4)
+  milestone=$(authed POST "$papi/$project/milestones" "$token" '{"title":"Foundation"}' | head -n -1 | grep -oE '"id":"[^"]+"' | head -1 | cut -d'"' -f4)
+  if [ -z "$project" ] || [ -z "$milestone" ]; then
+    echo "FAIL ledger project setup: $project $milestone"; failures=$((failures + 1)); return
+  fi
+
+  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"$client_email\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
+  local invite_token; invite_token=$(json_field "$(head -n -1 <<<"$out")" token)
+  out=$(curl -sS -X POST "$idapi/invitations/accept" -H 'content-type: application/json' \
+    -d "{\"token\":\"$invite_token\",\"password\":\"$password\",\"full_name\":\"E2E Ledger Client\"}" -w '\n%{http_code}')
+  client_token=$(json_field "$(head -n -1 <<<"$out")" token)
+  out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$other_email\",\"password\":\"$password\",\"full_name\":\"E2E Ledger Other\",\"workspace_name\":\"Other Ledger\",\"starting_role\":\"developer\"}")
+  outsider_token=$(json_field "$out" token)
+  if [ -z "$client_token" ] || [ -z "$outsider_token" ]; then
+    echo "FAIL ledger members: client=$client_token other=$outsider_token"; failures=$((failures + 1)); return
+  fi
+
+  photo=$(mktemp --suffix=.png)
+  echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$photo"
+
+  out=$(curl -sS -X POST "$api/projects/$project/transactions" -H "authorization: Bearer $client_token" \
+    -F "transaction={\"amount\":\"500000.00\",\"currency\":\"NGN\",\"direction\":\"payment_in\",\"payment_reference\":\"BANK-REF-1\",\"description\":\"First transfer\",\"paid_at\":\"2026-03-01\",\"milestone_id\":\"$milestone\"};type=application/json" \
+    -F "proof=@$photo;filename=receipt.png;type=image/png" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); tx=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$tx" ]; then
+    echo "FAIL ledger log ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  [[ "$body" == *'"status":"pending"'* && "$body" == *'"file_name":"receipt.png"'* ]] \
+    && echo "ok   POST /api/v1/ledger/projects/$project/transactions -> 201, pending with a proof" \
+    || { echo "FAIL ledger log body: $body"; failures=$((failures + 1)); }
+
+  out=$(authed POST "$api/transactions/$tx/verify" "$client_token")
+  if [ "$(tail -1 <<<"$out")" != "409" ]; then
+    echo "FAIL the creator must not verify their own entry: $out"; failures=$((failures + 1))
+  else
+    echo "ok   the client verifying their own entry -> 409"
+  fi
+
+  out=$(authed POST "$api/transactions/$tx/dispute" "$token" '{"reason":"wrong bank reference"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"status":"disputed"'* || "$body" != *'"dispute_reason":"wrong bank reference"'* ]]; then
+    echo "FAIL ledger dispute ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  echo "ok   POST /transactions/$tx/dispute -> 200, disputed with the reason"
+
+  out=$(authed PATCH "$api/transactions/$tx/resubmit" "$client_token" '{"amount":"650000.00","payment_reference":"BANK-REF-2","description":"Corrected transfer","paid_at":"2026-03-02"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"status":"pending"'* || "$body" != *'"payment_reference":"BANK-REF-2"'* || "$body" != *'"amount":"650000.00"'* ]]; then
+    echo "FAIL ledger resubmit ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  echo "ok   PATCH /transactions/$tx/resubmit -> 200, pending with the amended reference"
+
+  out=$(authed POST "$api/transactions/$tx/verify" "$token")
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"status":"verified"'* || "$body" != *'"acknowledged_by_role":"developer"'* ]]; then
+    echo "FAIL ledger verify ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  echo "ok   POST /transactions/$tx/verify -> 200, verified and acknowledged"
+
+  out=$(authed POST "$api/transactions/$tx/void" "$client_token")
+  [[ "$(tail -1 <<<"$out")" == "409" ]] && echo "ok   a verified entry refuses void -> 409" \
+    || { echo "FAIL a verified entry must refuse void: $out"; failures=$((failures + 1)); }
+  out=$(authed POST "$api/transactions/$tx/dispute" "$token" '{"reason":"again"}')
+  [[ "$(tail -1 <<<"$out")" == "409" ]] && echo "ok   a verified entry refuses a second dispute -> 409" \
+    || { echo "FAIL a verified entry must refuse dispute: $out"; failures=$((failures + 1)); }
+  out=$(authed PATCH "$api/transactions/$tx/resubmit" "$client_token" '{"payment_reference":"X"}')
+  [[ "$(tail -1 <<<"$out")" == "409" ]] && echo "ok   a verified entry refuses resubmit -> 409" \
+    || { echo "FAIL a verified entry must refuse resubmit: $out"; failures=$((failures + 1)); }
+
+  out=$(authed GET "$api/transactions/$tx" "$token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  local types; types=$(grep -oE '"event_type":"[^"]+"' <<<"$body" | cut -d'"' -f4 | paste -sd, -)
+  if [ "$code" != "200" ] || [ "$types" != "created,disputed,resubmitted,verified" ]; then
+    echo "FAIL ledger detail events ($code): $types / $body"; failures=$((failures + 1))
+  else
+    echo "ok   GET /transactions/$tx -> 200, four events in order: $types"
+  fi
+
+  out=$(authed GET "$api/projects/$project/transactions?status=verified" "$client_token"); code=$(tail -1 <<<"$out")
+  [[ "$code" == "200" && "$(head -n -1 <<<"$out")" == *"\"id\":\"$tx\""* ]] \
+    && echo "ok   GET ledger list?status=verified -> 200 with the entry" \
+    || { echo "FAIL ledger list: $code $out"; failures=$((failures + 1)); }
+
+  local got; got=$(curl -sS -o "$photo.downloaded" -w '%{http_code} %{content_type}' -H "authorization: Bearer $client_token" "$api/transactions/$tx/proof")
+  if [ "$got" != "200 image/png" ] || ! cmp -s "$photo" "$photo.downloaded"; then
+    echo "FAIL ledger proof download: $got"; failures=$((failures + 1))
+  else
+    echo "ok   GET /transactions/$tx/proof -> 200 image/png, the same bytes"
+  fi
+  got=$(curl -sS -o /dev/null -w '%{http_code}' "$api/transactions/$tx/proof")
+  [[ "$got" == "401" ]] && echo "ok   proof without a session -> 401" \
+    || { echo "FAIL proof without a session: $got"; failures=$((failures + 1)); }
+  got=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $outsider_token" "$api/transactions/$tx/proof")
+  [[ "$got" == "404" ]] && echo "ok   proof from outside the workspace -> 404" \
+    || { echo "FAIL proof from outside the workspace: $got"; failures=$((failures + 1)); }
+  rm -f "$photo" "$photo.downloaded"
+}
+
 projects
+ledger
+
 if [ $failures -ne 0 ]; then
   echo "$failures check(s) failed"
   exit 1

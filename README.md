@@ -130,10 +130,10 @@ the install works on Node 24 (`nix develop`) and on Node 25.
 
 ```bash
 just verify        # fmt, clippy, cargo test, svelte-check, vitest
-just e2e           # routing checks, an identity flow, and a projects flow, against a running server on :4000
+just e2e           # routing, identity, projects, and ledger flows, against a running server on :4000
 ```
 
-The identity and projects tests need a Postgres server. They read
+The identity, projects, and ledger tests need a Postgres server. They read
 `DATABASE_URL` from `.env` when they compile, and each test gets a fresh
 database on that server, which it drops afterwards. The two `propty-core`
 tests still read `TEST_DATABASE_URL`.
@@ -159,9 +159,11 @@ Every domain crate has the same four parts: `domain`, `ports`, `service`,
 crates/core/       ids, types, AppError. No framework imports.
 crates/identity/   Slice 01: auth, workspaces, roles, scoped invitations
 crates/projects/   Slice 02: projects, milestones, progress updates with media
+crates/ledger/     Slice 03: two-way payment ledger with maker-checker audit trail
+crates/storage/    the shared storage port with LocalDisk and S3 adapters
 crates/http/       the shared HTTP contract: error body, extractors, session token
 crates/server/     the binary: config, state, pool and migrations, wiring, static assets
-crates/ledger,assets,leasing/   reserved for Slices 03 to 06
+crates/assets,leasing/   reserved for Slices 05 and 06
 migrations/        SQLx migrations, one file per slice
 ui/                Svelte 5 + Vite; ui/dist is embedded
 docs/              api.md, architecture.md, ui.md, checkpoints/

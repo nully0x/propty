@@ -1,5 +1,19 @@
 # propty
 
+## Branching
+
+Before you start implementing, sync `main` with the remote: fetch, then on
+`main` fast-forward only. If `main` has diverged from the remote, stop and
+tell me instead of merging or rebasing.
+
+Always start from the latest `main`. Check that the branch is in tandem
+with what you are working on: it must contain the latest `main` and every
+slice it builds on. When a prerequisite slice is not merged into `main`
+yet, switch to that slice's branch and verify it contains the latest
+`main`, then create the new branch from it; say which base you used. Never
+branch from an older `main` or from a branch that is missing the work you
+depend on.
+
 ## Build order
 
 Build a feature in this order. Verify each step on the real stack before you

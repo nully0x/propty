@@ -11,7 +11,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 propty-http.workspace = true
-rust-s3.workspace = true
+propty-storage.workspace = true
 axum.workspace = true
 tokio-stream.workspace = true
 serde.workspace = true
@@ -29,6 +29,7 @@ testing = []
 async-trait.workspace = true
 propty-projects = { path = ".", features = ["testing"] }
 serde_json.workspace = true
+rust-s3.workspace = true
 tower.workspace = true
 
 [lints]

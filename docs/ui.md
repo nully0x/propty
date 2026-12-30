@@ -10,7 +10,8 @@ component, so the new part matches the rest.
 - Plain CSS in `ui/src/app.css`. There is no CSS framework and no Tailwind.
 - Fonts are self-hosted through `@fontsource`: IBM Plex Sans (400, 500, 600,
   700) and IBM Plex Mono (400). No font comes from a CDN.
-- One icon: the brand mark in `ui/src/lib/ui/Mark.svelte`. There is no icon
+- Two icons: the brand mark in `ui/src/lib/ui/Mark.svelte` and the lock in
+  `ui/src/lib/ui/Lock.svelte` for verified ledger entries. There is no icon
   set. Add one when a page needs more than a few icons.
 
 ## Pages and routes
@@ -26,7 +27,7 @@ shell: the top bar, then one page.
 | `/accept`  | Accept an invitation      | `AcceptInvite.svelte`  | `?token=` in the link    |
 | `/account` | Profile, theme, workspaces | `Account.svelte`      | signed in                |
 | `/workspaces/{id}/projects` | The projects of a workspace | `Projects.svelte` | a developer or a client of the workspace |
-| `/projects/{id}` | One project: overview, milestones, site feed | `Project.svelte` | a developer or a client of its workspace |
+| `/projects/{id}` | One project: overview, milestones, site feed, ledger | `Project.svelte` | a developer or a client of its workspace |
 
 Every other path shows the home page. The server serves the entry page for
 every path that is not an asset, so a deep link works after a reload. A
@@ -190,6 +191,10 @@ from the server. Do not write a new one.
 
 The brand mark. Use it once, in the bar.
 
+### `Lock`
+
+The small lock inside a verified ledger badge. It uses `currentColor`.
+
 ## Primitives
 
 These are classes in `ui/src/app.css`. Use them in the markup of a page.
@@ -215,7 +220,7 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.sr-only`     | text for a screen reader only                              |
 | `.row`         | a line with space between its ends: a title and a badge, or two buttons |
 | `.actions`     | buttons that belong to one item and wrap together              |
-| `.badge`       | a status pill; add `.badge-in_progress`, `.badge-completed`, `.badge-on_hold`, or `.badge-archived` |
+| `.badge`       | a status pill; add `.badge-in_progress`, `.badge-completed`, `.badge-on_hold`, or `.badge-archived` for projects and milestones, or `.badge-pending`, `.badge-verified`, `.badge-disputed`, `.badge-voided` for ledger entries |
 | `.tabs` / `.tab` | a tab list; the selected tab has `aria-selected="true"`    |
 | `.grid`        | a list of cards that wraps from one to three across        |
 | `.project`     | a `.card` that is a link, for the project list            |
@@ -224,6 +229,11 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.post`        | the form that posts a site update, inside a card           |
 | `.timeline` / `.entry` | the site feed: a line on the left, one entry per update |
 | `.thumbs` / `.thumb` | inline photos of an update, square and cropped      |
+| `.pills` / `.pill` | filter pills; the active pill has `aria-pressed="true"` |
+| `.ledger-list` / `.ledger-item` | the ledger entries in a card |
+| `.audit`       | the chronological event list inside a transaction drawer |
+| `.drawer-backdrop` / `.drawer` | the overlay and right-side drawer of a transaction detail |
+| `.proof-preview` | the inline receipt image inside the drawer        |
 
 ### Example: a page
 

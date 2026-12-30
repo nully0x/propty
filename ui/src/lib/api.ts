@@ -292,6 +292,85 @@ export interface UpdateQuery {
 /** What the server stores with one new update; more files go up one by one. */
 export const maxFilesPerUpdate = 5;
 
+export type TransactionStatus = 'pending' | 'verified' | 'disputed' | 'voided';
+export type TransactionDirection = 'payment_in' | 'expense_out' | 'rent_payment';
+export type TransactionEventType = 'created' | 'verified' | 'disputed' | 'resubmitted' | 'voided';
+
+export interface ProofAttachment {
+  fileName: string;
+  contentType: string;
+  fileSizeBytes: number;
+  downloadUrl: string;
+}
+
+export interface Transaction {
+  id: string;
+  workspaceId: string;
+  scopeType: 'project' | 'asset';
+  scopeId: string;
+  milestoneId: string | null;
+  amount: string;
+  currency: string;
+  direction: TransactionDirection;
+  paymentReference: string;
+  description: string;
+  paidAt: string;
+  proof: ProofAttachment | null;
+  status: TransactionStatus;
+  createdByUserId: string;
+  createdByRole: Role;
+  acknowledgedByUserId: string | null;
+  acknowledgedByRole: Role | null;
+  acknowledgedAt: string | null;
+  disputeReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TransactionEvent {
+  id: string;
+  transactionId: string;
+  eventType: TransactionEventType;
+  actorUserId: string;
+  actorRole: Role;
+  note: string | null;
+  createdAt: string;
+}
+
+export interface TransactionDetail extends Transaction {
+  events: TransactionEvent[];
+}
+
+export interface TransactionPage {
+  items: Transaction[];
+  nextCursor: string | null;
+}
+
+export interface LogTransactionInput {
+  amount: string;
+  currency: string;
+  direction: TransactionDirection;
+  paymentReference: string;
+  description?: string;
+  paidAt: string;
+  milestoneId?: string;
+}
+
+export interface ResubmitInput {
+  amount?: string;
+  paymentReference?: string;
+  description?: string;
+  paidAt?: string;
+}
+
+export interface TransactionQuery {
+  status?: TransactionStatus;
+  milestoneId?: string;
+  direction?: TransactionDirection;
+  limit?: number;
+  cursor?: string;
+}
+
 const projectStatuses: readonly ProjectStatus[] = ['planning', 'in_progress', 'on_hold', 'completed', 'archived'];
 const milestoneStatuses: readonly MilestoneStatus[] = ['not_started', 'in_progress', 'completed'];
 
@@ -366,6 +445,70 @@ function parsePage(value: unknown): UpdatePage {
   return { items: list(page.items).map(parseUpdate), nextCursor: nullableText(page.next_cursor) };
 }
 
+const transactionStatuses: readonly TransactionStatus[] = ['pending', 'verified', 'disputed', 'voided'];
+const transactionDirections: readonly TransactionDirection[] = ['payment_in', 'expense_out', 'rent_payment'];
+const transactionEventTypes: readonly TransactionEventType[] = ['created', 'verified', 'disputed', 'resubmitted', 'voided'];
+
+function parseProof(value: unknown): ProofAttachment | null {
+  if (value === null) return null;
+  const p = record(value);
+  return {
+    fileName: text(p.file_name),
+    contentType: text(p.content_type),
+    fileSizeBytes: integer(p.file_size_bytes),
+    downloadUrl: text(p.download_url),
+  };
+}
+
+function parseTransaction(value: unknown): Transaction {
+  const t = record(value);
+  return {
+    id: text(t.id),
+    workspaceId: text(t.workspace_id),
+    scopeType: oneOf(t.scope_type, ['project', 'asset'] as const),
+    scopeId: text(t.scope_id),
+    milestoneId: nullableText(t.milestone_id),
+    amount: text(t.amount),
+    currency: text(t.currency),
+    direction: oneOf(t.direction, transactionDirections),
+    paymentReference: text(t.payment_reference),
+    description: text(t.description),
+    paidAt: text(t.paid_at),
+    proof: parseProof(t.proof),
+    status: oneOf(t.status, transactionStatuses),
+    createdByUserId: text(t.created_by_user_id),
+    createdByRole: oneOf(t.created_by_role, roles),
+    acknowledgedByUserId: nullableText(t.acknowledged_by_user_id),
+    acknowledgedByRole: t.acknowledged_by_role === null ? null : oneOf(t.acknowledged_by_role, roles),
+    acknowledgedAt: nullableText(t.acknowledged_at),
+    disputeReason: nullableText(t.dispute_reason),
+    createdAt: text(t.created_at),
+    updatedAt: text(t.updated_at),
+  };
+}
+
+function parseTransactionEvent(value: unknown): TransactionEvent {
+  const e = record(value);
+  return {
+    id: text(e.id),
+    transactionId: text(e.transaction_id),
+    eventType: oneOf(e.event_type, transactionEventTypes),
+    actorUserId: text(e.actor_user_id),
+    actorRole: oneOf(e.actor_role, roles),
+    note: nullableText(e.note),
+    createdAt: text(e.created_at),
+  };
+}
+
+function parseTransactionDetail(value: unknown): TransactionDetail {
+  return { ...parseTransaction(value), events: list(record(value).events).map(parseTransactionEvent) };
+}
+
+function parseTransactionPage(value: unknown): TransactionPage {
+  const page = record(value);
+  return { items: list(page.items).map(parseTransaction), nextCursor: nullableText(page.next_cursor) };
+}
+
 /** The fields that were set; `null` is a value and stays, `undefined` means absent. */
 function present(payload: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== undefined));
@@ -374,6 +517,7 @@ function present(payload: Record<string, unknown>): Record<string, unknown> {
 
 const IDENTITY = '/api/v1/identity';
 const PROJECTS = '/api/v1/projects';
+const LEDGER = '/api/v1/ledger';
 
 /// One request in the error contract; the body comes back unparsed.
 async function call(url: string, init: RequestInit): Promise<unknown> {
@@ -592,6 +736,70 @@ export const api = {
 
     async deleteMedia(mediaId: string): Promise<void> {
       await request(PROJECTS, `/media/${mediaId}`, send('DELETE'), () => undefined);
+    },
+  },
+
+  ledger: {
+    logTransaction(projectId: string, input: LogTransactionInput, proof?: File): Promise<Transaction> {
+      const payload = present({
+        amount: input.amount,
+        currency: input.currency,
+        direction: input.direction,
+        payment_reference: input.paymentReference,
+        description: input.description,
+        paid_at: input.paidAt,
+        milestone_id: input.milestoneId,
+      });
+      if (proof) {
+        const form = new FormData();
+        form.append('transaction', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+        form.append('proof', proof);
+        return call(`${LEDGER}/projects/${projectId}/transactions`, { method: 'POST', body: form }).then(parseTransaction);
+      }
+      return request(LEDGER, `/projects/${projectId}/transactions`, send('POST', payload), parseTransaction);
+    },
+
+    listTransactions(projectId: string, query: TransactionQuery): Promise<TransactionPage> {
+      const params = new URLSearchParams();
+      if (query.status !== undefined) params.set('status', query.status);
+      if (query.milestoneId !== undefined) params.set('milestone_id', query.milestoneId);
+      if (query.direction !== undefined) params.set('direction', query.direction);
+      if (query.limit !== undefined) params.set('limit', String(query.limit));
+      if (query.cursor !== undefined) params.set('cursor', query.cursor);
+      const suffix = params.size === 0 ? '' : `?${params}`;
+      return request(LEDGER, `/projects/${projectId}/transactions${suffix}`, send('GET'), parseTransactionPage);
+    },
+
+    getTransaction(id: string): Promise<TransactionDetail> {
+      return request(LEDGER, `/transactions/${id}`, send('GET'), parseTransactionDetail);
+    },
+
+    verifyTransaction(id: string): Promise<Transaction> {
+      return request(LEDGER, `/transactions/${id}/verify`, send('POST'), parseTransaction);
+    },
+
+    disputeTransaction(id: string, reason: string): Promise<Transaction> {
+      return request(LEDGER, `/transactions/${id}/dispute`, send('POST', { reason }), parseTransaction);
+    },
+
+    resubmitTransaction(id: string, input: ResubmitInput, proof?: File): Promise<Transaction> {
+      const payload = present({
+        amount: input.amount,
+        payment_reference: input.paymentReference,
+        description: input.description,
+        paid_at: input.paidAt,
+      });
+      if (proof) {
+        const form = new FormData();
+        form.append('resubmit', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+        form.append('proof', proof);
+        return call(`${LEDGER}/transactions/${id}/resubmit`, { method: 'PATCH', body: form }).then(parseTransaction);
+      }
+      return request(LEDGER, `/transactions/${id}/resubmit`, send('PATCH', payload), parseTransaction);
+    },
+
+    voidTransaction(id: string): Promise<Transaction> {
+      return request(LEDGER, `/transactions/${id}/void`, send('POST'), parseTransaction);
     },
   },
 };

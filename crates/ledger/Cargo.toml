@@ -4,5 +4,32 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+propty-core.workspace = true
+propty-http.workspace = true
+propty-storage.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio-stream.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[features]
+testing = []
+
+[dev-dependencies]
+async-trait.workspace = true
+propty-ledger = { path = ".", features = ["testing"] }
+serde_json.workspace = true
+tower.workspace = true
+
 [lints]
 workspace = true

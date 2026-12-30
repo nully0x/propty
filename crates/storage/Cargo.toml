@@ -1,0 +1,20 @@
+[package]
+name = "propty-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+propty-core.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+rust-s3.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

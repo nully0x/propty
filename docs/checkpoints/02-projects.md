@@ -31,9 +31,9 @@ crates/projects/src/
   ports/                    inbound.rs (ProjectsUseCases), outbound.rs (repositories, storage, access, sessions, transaction)
   service/                  projects_service.rs
   adapters/postgres/        mod.rs (transactor), project_repo, milestone_repo, update_repo, media_repo
-  adapters/storage/         local.rs (LocalDisk), s3.rs (S3)
   adapters/http/            routes, handlers, dto, extractors
   in_memory.rs              the store behind the fast tests (feature "testing")
+crates/storage/src/        local.rs (LocalDisk), s3.rs (S3), shared StoragePort
 crates/server/src/          config.rs (+ upload dir, storage backend), state.rs, access.rs (the identity bridge), main.rs
 migrations/0002_projects_init.sql
 ui/src/                     the project list and the project page

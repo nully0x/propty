@@ -127,6 +127,30 @@ pub enum MilestoneStatus {
     Completed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransactionStatus {
+    Pending,
+    Verified,
+    Disputed,
+    Voided,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransactionDirection {
+    PaymentIn,
+    ExpenseOut,
+    RentPayment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerScopeType {
+    Project,
+    Asset,
+}
+
 impl ProjectStatus {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -186,6 +210,92 @@ impl FromStr for MilestoneStatus {
         MilestoneStatus::ALL
             .into_iter()
             .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+impl TransactionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransactionStatus::Pending => "pending",
+            TransactionStatus::Verified => "verified",
+            TransactionStatus::Disputed => "disputed",
+            TransactionStatus::Voided => "voided",
+        }
+    }
+
+    pub const ALL: [TransactionStatus; 4] = [
+        TransactionStatus::Pending,
+        TransactionStatus::Verified,
+        TransactionStatus::Disputed,
+        TransactionStatus::Voided,
+    ];
+
+    /// Verified and voided entries can never change again.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            TransactionStatus::Verified | TransactionStatus::Voided
+        )
+    }
+}
+
+impl TransactionDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransactionDirection::PaymentIn => "payment_in",
+            TransactionDirection::ExpenseOut => "expense_out",
+            TransactionDirection::RentPayment => "rent_payment",
+        }
+    }
+
+    pub const ALL: [TransactionDirection; 3] = [
+        TransactionDirection::PaymentIn,
+        TransactionDirection::ExpenseOut,
+        TransactionDirection::RentPayment,
+    ];
+}
+
+impl LedgerScopeType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LedgerScopeType::Project => "project",
+            LedgerScopeType::Asset => "asset",
+        }
+    }
+
+    pub const ALL: [LedgerScopeType; 2] = [LedgerScopeType::Project, LedgerScopeType::Asset];
+}
+
+impl FromStr for TransactionStatus {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        TransactionStatus::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+impl FromStr for TransactionDirection {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        TransactionDirection::ALL
+            .into_iter()
+            .find(|direction| direction.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+impl FromStr for LedgerScopeType {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        LedgerScopeType::ALL
+            .into_iter()
+            .find(|scope| scope.as_str() == value)
             .ok_or_else(|| UnknownValue(value.to_owned()))
     }
 }
@@ -454,5 +564,35 @@ mod tests {
                 .checked_add(&Money::new(1, "XAF".parse().unwrap())),
             None
         );
+    }
+
+    #[test]
+    fn ledger_enums_round_trip_through_their_wire_names() {
+        for status in TransactionStatus::ALL {
+            assert_eq!(status.as_str().parse::<TransactionStatus>(), Ok(status));
+        }
+        for direction in TransactionDirection::ALL {
+            assert_eq!(
+                direction.as_str().parse::<TransactionDirection>(),
+                Ok(direction)
+            );
+        }
+        for scope in LedgerScopeType::ALL {
+            assert_eq!(scope.as_str().parse::<LedgerScopeType>(), Ok(scope));
+        }
+        assert_eq!(TransactionStatus::Pending.as_str(), "pending");
+        assert_eq!(TransactionDirection::PaymentIn.as_str(), "payment_in");
+        assert_eq!(LedgerScopeType::Project.as_str(), "project");
+        assert!("PAID".parse::<TransactionStatus>().is_err());
+        assert!("credit".parse::<TransactionDirection>().is_err());
+        assert!("".parse::<LedgerScopeType>().is_err());
+    }
+
+    #[test]
+    fn only_verified_and_voided_transactions_are_terminal() {
+        assert!(!TransactionStatus::Pending.is_terminal());
+        assert!(!TransactionStatus::Disputed.is_terminal());
+        assert!(TransactionStatus::Verified.is_terminal());
+        assert!(TransactionStatus::Voided.is_terminal());
     }
 }

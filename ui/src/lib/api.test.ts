@@ -684,7 +684,56 @@ const budgetSummary = {
   ],
 };
 
-describe('ledger budget and audit export api', () => {
+const auditPack = {
+  project_name: 'Lekki Villa',
+  project_location: 'Plot 7, Lekki',
+  project_status: 'in_progress',
+  generated_at: '2026-12-30T01:00:00Z',
+  requested_by: 'Ada Client',
+  summary: budgetSummary,
+  transactions: [
+    {
+      transaction: {
+        id: 't1',
+        workspace_id: 'w1',
+        scope_type: 'project',
+        scope_id: 'p1',
+        milestone_id: 'm1',
+        amount: '650000.00',
+        currency: 'NGN',
+        direction: 'payment_in',
+        payment_reference: 'BANK-REF-2',
+        description: 'First, "corrected" transfer',
+        paid_at: '2026-03-02',
+        proof: null,
+        status: 'verified',
+        created_by_user_id: 'u1',
+        created_by_role: 'client',
+        acknowledged_by_user_id: 'u2',
+        acknowledged_by_role: 'developer',
+        acknowledged_at: '2026-03-03T10:00:00Z',
+        dispute_reason: null,
+        created_at: '2026-03-02T09:00:00Z',
+        updated_at: '2026-03-03T10:00:00Z',
+      },
+      events: [
+        {
+          id: 'e1',
+          transaction_id: 't1',
+          event_type: 'created',
+          actor_user_id: 'u1',
+          actor_role: 'client',
+          note: null,
+          created_at: '2026-03-02T09:00:00Z',
+        },
+      ],
+      created_by_name: 'Ada Client',
+      acknowledged_by_name: 'Grace Developer',
+    },
+  ],
+};
+
+describe('ledger budget and audit pack api', () => {
   it('reads the budget summary with its milestone breakdown', async () => {
     const capture = { calls: [] as { url: string; init: RequestInit }[] };
     transport(200, budgetSummary, capture);
@@ -709,50 +758,41 @@ describe('ledger budget and audit export api', () => {
     });
   });
 
-  it('downloads a CSV audit pack with the filename from the response header', async () => {
+  it('reads the structured audit pack with names and events', async () => {
     const capture = { calls: [] as { url: string; init: RequestInit }[] };
-    useTransport(async (input, init) => {
-      capture.calls.push({ url: String(input), init: init ?? {} });
-      return new Response('Date,Reference\r\n2026-03-02,VER-REF\r\n', {
-        status: 200,
-        headers: {
-          'content-type': 'text/csv',
-          'content-disposition': 'attachment; filename="propty-audit-lekki-villa-2026-12-30.csv"',
-        },
-      });
-    });
+    transport(200, auditPack, capture);
 
-    const file = await api.ledger.exportAuditPack('p1', { format: 'csv' });
+    const pack = await api.ledger.auditPack('p1');
 
-    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/export?format=csv&include_voided=false');
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/audit-pack?include_voided=false');
     expect(capture.calls[0].init.method).toBe('GET');
-    expect(file.filename).toBe('propty-audit-lekki-villa-2026-12-30.csv');
-    expect(await file.blob.text()).toContain('VER-REF');
+    expect(pack.projectName).toBe('Lekki Villa');
+    expect(pack.projectLocation).toBe('Plot 7, Lekki');
+    expect(pack.projectStatus).toBe('in_progress');
+    expect(pack.generatedAt).toBe('2026-12-30T01:00:00Z');
+    expect(pack.requestedBy).toBe('Ada Client');
+    expect(pack.summary.verifiedPaid).toBe('650000.00');
+    expect(pack.summary.milestones[0].title).toBe('Foundation');
+    expect(pack.transactions[0].transaction.paymentReference).toBe('BANK-REF-2');
+    expect(pack.transactions[0].transaction.amount).toBe('650000.00');
+    expect(pack.transactions[0].createdByName).toBe('Ada Client');
+    expect(pack.transactions[0].acknowledgedByName).toBe('Grace Developer');
+    expect(pack.transactions[0].events[0].eventType).toBe('created');
   });
 
-  it('passes include_voided and status, and downloads a PDF', async () => {
+  it('passes include_voided and status to the audit pack endpoint', async () => {
     const capture = { calls: [] as { url: string; init: RequestInit }[] };
-    useTransport(async (input, init) => {
-      capture.calls.push({ url: String(input), init: init ?? {} });
-      return new Response('%PDF-1.4 report', {
-        status: 200,
-        headers: {
-          'content-type': 'application/pdf',
-          'content-disposition': 'attachment; filename="propty-audit-lekki-villa-2026-12-30.pdf"',
-        },
-      });
-    });
+    transport(200, auditPack, capture);
 
-    const file = await api.ledger.exportAuditPack('p1', { format: 'pdf', includeVoided: true, status: 'verified' });
+    await api.ledger.auditPack('p1', { includeVoided: true, status: 'verified' });
 
-    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/export?format=pdf&include_voided=true&status=verified');
-    expect(file.filename.endsWith('.pdf')).toBe(true);
-    expect(await file.blob.text()).toContain('%PDF-1.4');
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/audit-pack?include_voided=true&status=verified');
+    expect(capture.calls[0].init.method).toBe('GET');
   });
 
-  it('turns an export error into an ApiError', async () => {
+  it('turns an audit pack error into an ApiError', async () => {
     transport(409, { error: { code: 'conflict', message: 'transactions in USD do not match the project currency NGN' } }, { calls: [] });
-    const error = (await api.ledger.exportAuditPack('p1', { format: 'csv' }).catch((e: unknown) => e)) as ApiError;
+    const error = (await api.ledger.auditPack('p1').catch((e: unknown) => e)) as ApiError;
     expect(error.status).toBe(409);
     expect(error.code).toBe('conflict');
   });

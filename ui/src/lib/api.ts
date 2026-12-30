@@ -397,15 +397,26 @@ export interface BudgetSummary {
   milestones: MilestoneBudgetBreakdown[];
 }
 
-export interface AuditExportQuery {
-  format: 'csv' | 'pdf';
+export interface AuditPackQuery {
   includeVoided?: boolean;
   status?: TransactionStatus;
 }
 
-export interface ExportedAudit {
-  blob: Blob;
-  filename: string;
+export interface AuditTransaction {
+  transaction: Transaction;
+  events: TransactionEvent[];
+  createdByName: string;
+  acknowledgedByName: string | null;
+}
+
+export interface AuditPack {
+  projectName: string;
+  projectLocation: string | null;
+  projectStatus: ProjectStatus;
+  generatedAt: string;
+  requestedBy: string;
+  summary: BudgetSummary;
+  transactions: AuditTransaction[];
 }
 
 const projectStatuses: readonly ProjectStatus[] = ['planning', 'in_progress', 'on_hold', 'completed', 'archived'];
@@ -610,6 +621,27 @@ function request<T>(base: string, path: string, init: RequestInit, parse: (body:
   return call(`${base}${path}`, init).then(parse);
 }
 
+
+function parseAuditPack(value: unknown): AuditPack {
+  const pack = record(value);
+  return {
+    projectName: text(pack.project_name),
+    projectLocation: nullableText(pack.project_location),
+    projectStatus: oneOf(pack.project_status, projectStatuses),
+    generatedAt: text(pack.generated_at),
+    requestedBy: text(pack.requested_by),
+    summary: parseBudgetSummary(pack.summary),
+    transactions: list(pack.transactions).map((item) => {
+      const entry = record(item);
+      return {
+        transaction: parseTransaction(entry.transaction),
+        events: list(entry.events).map(parseTransactionEvent),
+        createdByName: text(entry.created_by_name),
+        acknowledgedByName: nullableText(entry.acknowledged_by_name),
+      };
+    }),
+  };
+}
 function send(method: string, payload?: unknown): RequestInit {
   const headers = { 'content-type': 'application/json' };
   return payload === undefined
@@ -617,20 +649,6 @@ function send(method: string, payload?: unknown): RequestInit {
     : { method, headers, body: JSON.stringify(payload) };
 }
 
-async function callBinary(url: string, init: RequestInit): Promise<Response> {
-  let response: Response;
-  try {
-    response = await transport(url, { credentials: 'same-origin', ...init });
-  } catch {
-    throw new ApiError(0, 'network', 'The server did not answer.');
-  }
-  if (!response.ok) {
-    const body: unknown = await response.json().catch(() => null);
-    const detail = record(record(body).error);
-    throw new ApiError(response.status, text(detail.code), text(detail.message));
-  }
-  return response;
-}
 
 export const api = {
   register(input: { email: string; password: string; fullName: string; workspaceName: string; startingRole: Role }): Promise<Session> {
@@ -890,16 +908,11 @@ export const api = {
       return request(LEDGER, `/projects/${projectId}/summary`, send('GET'), parseBudgetSummary);
     },
 
-    async exportAuditPack(projectId: string, query: AuditExportQuery): Promise<ExportedAudit> {
+    auditPack(projectId: string, query: AuditPackQuery = {}): Promise<AuditPack> {
       const params = new URLSearchParams();
-      params.set('format', query.format);
       params.set('include_voided', String(query.includeVoided ?? false));
       if (query.status !== undefined) params.set('status', query.status);
-      const response = await callBinary(`${LEDGER}/projects/${projectId}/export?${params}`, send('GET'));
-      const filename =
-        response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ??
-        `propty-audit.${query.format}`;
-      return { blob: await response.blob(), filename };
+      return request(LEDGER, `/projects/${projectId}/audit-pack?${params}`, send('GET'), parseAuditPack);
     },
   },
 };

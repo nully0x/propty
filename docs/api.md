@@ -910,38 +910,97 @@ strings with two fraction digits.
 | 404 | `not_found` | the project is missing or the caller is not a member |
 | 409 | `conflict` | a transaction or milestone currency does not match the project currency |
 
-### Export the audit pack
+### Audit pack data
 
 ```bash
-curl -i -H 'authorization: Bearer $CLIENT' \
-  'localhost:4000/api/v1/ledger/projects/$PROJECT/export?format=csv&include_voided=false' \
-  -o audit.csv
+curl -H 'authorization: Bearer $CLIENT' \
+  'localhost:4000/api/v1/ledger/projects/$PROJECT/audit-pack?include_voided=false'
 ```
 
-`format` is `csv` or `pdf`. `include_voided` defaults to `false`; set it to
-`true` to include voided entries. `status` optionally filters by one of
-`pending`, `verified`, `disputed`, `voided`.
+200 with the structured report data for the project. The server does not
+render CSV or PDF files; the UI populates its report templates from this
+JSON and generates the downloads in the browser.
 
-The response is an attachment named
-`propty-audit-<project-slug>-<YYYY-MM-DD>.<ext>` with content type
-`text/csv` or `application/pdf` and `Cache-Control: private, no-store`.
+`include_voided` defaults to `false`; set it to `true` to include voided
+entries. `status` optionally filters by one of `pending`, `verified`,
+`disputed`, `voided`.
 
-The CSV has the header row and one row per transaction: Date, Reference,
-Direction, Milestone, Description, Amount, Currency, Status, Created By,
-Verified By, Verified At, Dispute Reason. Fields containing commas, quotes,
-or newlines are RFC-4180 quoted. The PDF is a multi-page report with the
-executive summary, the per-milestone table, the chronological transaction
-table with maker/checker names and status badges, and the footer disclaimer
-`Off-platform payments recorded and acknowledged via dual-party sign-off on
-Propty.`
+```json
+{
+  "project_name": "Lekki Villa",
+  "project_location": "Plot 7, Lekki",
+  "project_status": "in_progress",
+  "generated_at": "2026-12-30T01:00:00Z",
+  "requested_by": "Ada Client",
+  "summary": {
+    "currency": "NGN",
+    "planned_budget": "1000000.00",
+    "verified_paid": "650000.00",
+    "pending_amount": "0.00",
+    "disputed_amount": "0.00",
+    "remaining_budget": "350000.00",
+    "percent_funded": 65.0,
+    "verified_count": 1,
+    "pending_count": 0,
+    "disputed_count": 0,
+    "voided_count": 0,
+    "milestones": [
+      {
+        "milestone_id": "uuid",
+        "title": "Foundation",
+        "sequence_order": 1,
+        "allocated_budget": "500000.00",
+        "verified_paid": "650000.00",
+        "pending_amount": "0.00",
+        "disputed_amount": "0.00",
+        "remaining_budget": "-150000.00"
+      }
+    ]
+  },
+  "transactions": [
+    {
+      "transaction": {
+        "id": "uuid",
+        "amount": "650000.00",
+        "currency": "NGN",
+        "direction": "payment_in",
+        "payment_reference": "BANK-REF-2",
+        "description": "First, \"corrected\" transfer",
+        "paid_at": "2026-03-02",
+        "status": "verified",
+        "acknowledged_by_role": "developer",
+        "acknowledged_at": "2026-03-03T10:00:00Z"
+      },
+      "events": [
+        {
+          "id": "uuid",
+          "transaction_id": "uuid",
+          "event_type": "verified",
+          "actor_user_id": "uuid",
+          "actor_role": "developer",
+          "note": null,
+          "created_at": "2026-03-03T10:00:00Z"
+        }
+      ],
+      "created_by_name": "Ada Client",
+      "acknowledged_by_name": "Grace Developer"
+    }
+  ]
+}
+```
+
+Each transaction is the full transaction record plus its chronological
+audit events and readable maker/checker names. `summary` has the same
+shape as the budget summary endpoint, including the milestone breakdown.
 
 | Status | Code | When |
 | --- | --- | --- |
-| 200 | | the file bytes |
-| 400 | `bad_request` | `format` is missing or not `csv`/`pdf`, `include_voided` or `status` is invalid |
+| 200 | | the audit pack data |
+| 400 | `bad_request` | `include_voided` or `status` is invalid |
 | 403 | `forbidden` | the caller is a property manager or tenant |
 | 404 | `not_found` | the project is missing or the caller is not a member |
 | 409 | `conflict` | the rollup has a currency mismatch |
+
 
 ## Walkthrough
 

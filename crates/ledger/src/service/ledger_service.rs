@@ -18,7 +18,6 @@ pub struct LedgerService {
     projects: Arc<dyn ProjectLookupPort>,
     storage: Arc<dyn StoragePort>,
     notifications: Arc<dyn NotificationPort>,
-    exporter: Arc<dyn AuditExportPort>,
 }
 
 impl LedgerService {
@@ -28,7 +27,6 @@ impl LedgerService {
         projects: Arc<dyn ProjectLookupPort>,
         storage: Arc<dyn StoragePort>,
         notifications: Arc<dyn NotificationPort>,
-        exporter: Arc<dyn AuditExportPort>,
     ) -> Self {
         LedgerService {
             transactor,
@@ -36,7 +34,6 @@ impl LedgerService {
             projects,
             storage,
             notifications,
-            exporter,
         }
     }
 
@@ -499,11 +496,11 @@ impl LedgerUseCases for LedgerService {
         Ok(budget)
     }
 
-    async fn export_project_audit_pack(
+    async fn get_project_audit_pack(
         &self,
         caller: UserId,
-        request: ExportAuditPack,
-    ) -> Result<ExportedAudit, AppError> {
+        request: GetAuditPack,
+    ) -> Result<AuditPack, AppError> {
         let project = request.project;
         let workspace = Self::scope_workspace(
             self.projects.as_ref(),
@@ -612,7 +609,7 @@ impl LedgerUseCases for LedgerService {
                 item.transaction.id.0,
             )
         });
-        let pack = AuditPack {
+        Ok(AuditPack {
             project_name: header.name,
             project_location: header.location,
             project_status: header.status,
@@ -621,8 +618,7 @@ impl LedgerUseCases for LedgerService {
             summary: budget.summary,
             milestones: budget.milestones,
             transactions,
-        };
-        self.exporter.export(request.format, &pack).await
+        })
     }
 }
 
@@ -736,39 +732,8 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct RecordingExporter(Arc<Mutex<Vec<(AuditFormat, AuditPack)>>>);
-
-    impl RecordingExporter {
-        fn last(&self) -> (AuditFormat, AuditPack) {
-            self.0.lock().unwrap().last().cloned().expect("an export")
-        }
-    }
-
-    #[async_trait]
-    impl AuditExportPort for RecordingExporter {
-        async fn export(
-            &self,
-            format: AuditFormat,
-            pack: &AuditPack,
-        ) -> Result<ExportedAudit, AppError> {
-            self.0.lock().unwrap().push((format, pack.clone()));
-            let (extension, content_type) = match format {
-                AuditFormat::Csv => ("csv", "text/csv"),
-                AuditFormat::Pdf => ("pdf", "application/pdf"),
-            };
-            let slug = pack.project_name.to_lowercase().replace(' ', "-");
-            Ok(ExportedAudit {
-                bytes: format!("{format:?}:{}", pack.transactions.len()).into_bytes(),
-                filename: format!("propty-audit-{slug}-fixture.{extension}"),
-                content_type: content_type.into(),
-            })
-        }
-    }
-
     struct World {
         service: LedgerService,
-        exporter: RecordingExporter,
         store: InMemory,
         storage: MemoryStorage,
         access: TestAccess,
@@ -820,18 +785,15 @@ mod tests {
                 allocated_budget: Some(ngn(50_000_000)),
             },
         );
-        let exporter = RecordingExporter::default();
         let service = LedgerService::new(
             Arc::new(store.clone()),
             Arc::new(access.clone()),
             Arc::new(projects.clone()),
             Arc::new(storage.clone()),
             Arc::new(notifications.clone()),
-            Arc::new(exporter.clone()),
         );
         World {
             service,
-            exporter,
             store,
             storage,
             access,
@@ -1393,7 +1355,6 @@ mod tests {
             Arc::new(projects),
             Arc::new(storage.clone()),
             Arc::new(RecordingNotifications::default()),
-            Arc::new(RecordingExporter::default()),
         );
         let mut request = LogTransaction {
             scope_type: LedgerScopeType::Project,
@@ -1503,7 +1464,6 @@ mod tests {
             Arc::new(projects),
             Arc::new(BrokenStorage),
             Arc::new(RecordingNotifications::default()),
-            Arc::new(RecordingExporter::default()),
         );
         let mut request = payload_for(&world);
         request.scope_id = ScopeId(project.0);
@@ -1870,7 +1830,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_audit_pack_exports_csv_and_pdf_with_names_filters_and_voided_toggle() {
+    async fn the_audit_pack_returns_names_filters_and_voided_toggle() {
         let world = world();
         world.access.set_name(world.client, "Ada Client");
         world.access.set_name(world.developer, "Grace Developer");
@@ -1887,7 +1847,6 @@ mod tests {
         s.void_transaction(world.client, voided.id)
             .await
             .expect("voided");
-        // Give each entry a distinct reference for the export assertions.
         world.store.edit(|data| {
             for transaction in &mut data.transactions {
                 match transaction.id {
@@ -1899,23 +1858,20 @@ mod tests {
             }
         });
 
-        let export = |format, include_voided, status| ExportAuditPack {
+        let request = |include_voided, status| GetAuditPack {
             project: world.project,
-            format,
             include_voided,
             status,
         };
-        let csv = s
-            .export_project_audit_pack(world.client, export(AuditFormat::Csv, false, None))
+        let pack = s
+            .get_project_audit_pack(world.client, request(false, None))
             .await
-            .expect("csv");
-        assert_eq!(csv.content_type, "text/csv");
-        assert!(csv.filename.starts_with("propty-audit-lekki-villa-"));
-        assert!(csv.filename.ends_with(".csv"));
-        let (format, pack) = world.exporter.last();
-        assert!(matches!(format, AuditFormat::Csv));
+            .expect("pack");
         assert_eq!(pack.project_name, "Lekki Villa");
+        assert_eq!(pack.project_location.as_deref(), Some("Plot 7, Lekki"));
+        assert_eq!(pack.requested_by, "Ada Client");
         assert_eq!(pack.milestones.len(), 1);
+        assert_eq!(pack.summary.verified_paid, ngn(50_000_000));
         let references: Vec<&str> = pack
             .transactions
             .iter()
@@ -1938,14 +1894,11 @@ mod tests {
             Some("Grace Developer")
         );
         assert_eq!(verified_entry.events.len(), 2);
-        assert_eq!(pack.summary.verified_paid, ngn(50_000_000));
 
-        let with_voided = s
-            .export_project_audit_pack(world.client, export(AuditFormat::Csv, true, None))
+        let pack = s
+            .get_project_audit_pack(world.client, request(true, None))
             .await
-            .expect("csv with voided");
-        assert_eq!(with_voided.content_type, "text/csv");
-        let (_, pack) = world.exporter.last();
+            .expect("with voided");
         let references: Vec<&str> = pack
             .transactions
             .iter()
@@ -1954,45 +1907,28 @@ mod tests {
         assert!(references.contains(&"VOID-REF"));
         assert_eq!(pack.transactions.len(), 3);
 
-        let only_verified = s
-            .export_project_audit_pack(
+        let pack = s
+            .get_project_audit_pack(
                 world.client,
-                export(AuditFormat::Csv, true, Some(TransactionStatus::Verified)),
+                request(true, Some(TransactionStatus::Verified)),
             )
             .await
             .expect("filtered");
-        assert_eq!(only_verified.content_type, "text/csv");
-        let (_, pack) = world.exporter.last();
         assert_eq!(pack.transactions.len(), 1);
         assert_eq!(
             pack.transactions[0].transaction.payment_reference,
             "VER-REF"
         );
 
-        let pdf = s
-            .export_project_audit_pack(world.client, export(AuditFormat::Pdf, true, None))
-            .await
-            .expect("pdf");
-        assert_eq!(pdf.content_type, "application/pdf");
-        assert!(pdf.filename.ends_with(".pdf"));
-        let (format, pack) = world.exporter.last();
-        assert!(matches!(format, AuditFormat::Pdf));
-        assert_eq!(pack.transactions.len(), 3);
-        assert!(
-            pack.transactions
-                .iter()
-                .any(|entry| entry.created_by_name == "Ada Client")
-        );
-
         let manager = member(&world, Role::PropertyManager);
         let error = s
-            .export_project_audit_pack(manager, export(AuditFormat::Csv, false, None))
+            .get_project_audit_pack(manager, request(false, None))
             .await
             .expect_err("manager");
         assert_eq!(error.parts().1, "forbidden");
         let outsider = UserId(Uuid::new_v4());
         let error = s
-            .export_project_audit_pack(outsider, export(AuditFormat::Csv, false, None))
+            .get_project_audit_pack(outsider, request(false, None))
             .await
             .expect_err("outsider");
         assert_eq!(error.parts().2, "workspace not found");

@@ -1,10 +1,13 @@
 use chrono::{DateTime, NaiveDate, Utc};
-use propty_core::{LedgerScopeType, Money, Role, TransactionDirection, TransactionStatus};
+use propty_core::{
+    LedgerScopeType, Money, ProjectStatus, Role, TransactionDirection, TransactionStatus,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    BudgetSummary, MilestoneBudgetBreakdown, ProjectBudget, Transaction, TransactionEvent,
+    AuditPack, AuditTransaction, BudgetSummary, MilestoneBudgetBreakdown, ProjectBudget,
+    Transaction, TransactionEvent,
 };
 use crate::ports::inbound::{TransactionDetail, TransactionPage};
 
@@ -35,8 +38,7 @@ pub struct DisputeRequest {
 }
 
 #[derive(Deserialize)]
-pub struct AuditExportQuery {
-    pub format: String,
+pub struct AuditPackQuery {
     #[serde(default)]
     pub include_voided: bool,
     pub status: Option<String>,
@@ -245,5 +247,51 @@ impl From<ProjectBudget> for BudgetSummaryResponse {
         let mut response = BudgetSummaryResponse::from(budget.summary);
         response.milestones = budget.milestones.into_iter().map(Into::into).collect();
         response
+    }
+}
+
+#[derive(Serialize)]
+pub struct AuditTransactionResponse {
+    pub transaction: TransactionResponse,
+    pub events: Vec<TransactionEventResponse>,
+    pub created_by_name: String,
+    pub acknowledged_by_name: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AuditPackResponse {
+    pub project_name: String,
+    pub project_location: Option<String>,
+    pub project_status: ProjectStatus,
+    pub generated_at: DateTime<Utc>,
+    pub requested_by: String,
+    pub summary: BudgetSummaryResponse,
+    pub transactions: Vec<AuditTransactionResponse>,
+}
+
+impl From<AuditTransaction> for AuditTransactionResponse {
+    fn from(item: AuditTransaction) -> Self {
+        AuditTransactionResponse {
+            transaction: item.transaction.into(),
+            events: item.events.into_iter().map(Into::into).collect(),
+            created_by_name: item.created_by_name,
+            acknowledged_by_name: item.acknowledged_by_name,
+        }
+    }
+}
+
+impl From<AuditPack> for AuditPackResponse {
+    fn from(pack: AuditPack) -> Self {
+        let mut summary = BudgetSummaryResponse::from(pack.summary);
+        summary.milestones = pack.milestones.into_iter().map(Into::into).collect();
+        AuditPackResponse {
+            project_name: pack.project_name,
+            project_location: pack.project_location,
+            project_status: pack.project_status,
+            generated_at: pack.generated_at,
+            requested_by: pack.requested_by,
+            summary,
+            transactions: pack.transactions.into_iter().map(Into::into).collect(),
+        }
     }
 }

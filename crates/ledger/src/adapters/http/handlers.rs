@@ -17,10 +17,9 @@ use crate::adapters::http::dto::*;
 use crate::adapters::http::extractors::{CurrentUser, Json, Path, Query};
 use crate::domain::MAX_FILE_SIZE_BYTES;
 use crate::ports::inbound::{
-    ExportAuditPack, LedgerUseCases, ListTransactions, LogTransaction, ProofUpload,
+    GetAuditPack, LedgerUseCases, ListTransactions, LogTransaction, ProofUpload,
     ResubmitTransaction,
 };
-use crate::ports::outbound::AuditFormat;
 
 type Ledger = Arc<dyn LedgerUseCases>;
 
@@ -368,51 +367,24 @@ pub async fn get_budget_summary(
     Ok(Json(budget.into()))
 }
 
-pub async fn export_audit_pack(
+pub async fn get_audit_pack(
     current: CurrentUser,
     State(ledger): State<Ledger>,
     Path(project): Path<Uuid>,
-    Query(query): Query<AuditExportQuery>,
-) -> Result<Response, Rejection> {
-    let format = match query.format.as_str() {
-        "csv" => AuditFormat::Csv,
-        "pdf" => AuditFormat::Pdf,
-        _ => return Err(AppError::validation("format", "csv or pdf").into()),
-    };
+    Query(query): Query<AuditPackQuery>,
+) -> Result<Json<AuditPackResponse>, Rejection> {
     let status = query.status.as_deref().map(parse_status).transpose()?;
-    let exported = ledger
-        .export_project_audit_pack(
+    let pack = ledger
+        .get_project_audit_pack(
             current.user_id,
-            ExportAuditPack {
+            GetAuditPack {
                 project: propty_core::ProjectId(project),
-                format,
                 include_voided: query.include_voided,
                 status,
             },
         )
         .await?;
-    let content_type = HeaderValue::from_str(&exported.content_type)
-        .expect("the exporter content types are valid header values");
-    let disposition =
-        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", exported.filename))
-            .expect("the exporter file names are ASCII");
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, disposition),
-            (
-                header::HeaderName::from_static("x-content-type-options"),
-                HeaderValue::from_static("nosniff"),
-            ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            ),
-        ],
-        exported.bytes,
-    )
-        .into_response())
+    Ok(Json(pack.into()))
 }
 
 fn header_file_name(name: &str) -> String {

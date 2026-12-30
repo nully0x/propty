@@ -32,28 +32,6 @@ pub struct LedgerBucket {
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuditFormat {
-    Csv,
-    Pdf,
-}
-
-#[derive(Debug, Clone)]
-pub struct ExportedAudit {
-    pub bytes: Vec<u8>,
-    pub filename: String,
-    pub content_type: String,
-}
-
-#[async_trait]
-pub trait AuditExportPort: Send + Sync {
-    async fn export(
-        &self,
-        format: AuditFormat,
-        pack: &crate::domain::AuditPack,
-    ) -> Result<ExportedAudit, AppError>;
-}
-
 #[async_trait]
 pub trait WorkspaceAccessPort: Send + Sync {
     async fn roles_in(&self, workspace: WorkspaceId, user: UserId) -> Result<Vec<Role>, AppError>;

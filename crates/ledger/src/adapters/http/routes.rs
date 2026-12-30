@@ -16,8 +16,8 @@ pub fn router(ledger: Arc<dyn LedgerUseCases>, sessions: Arc<dyn SessionResolver
             get(handlers::get_budget_summary),
         )
         .route(
-            "/projects/{project_id}/export",
-            get(handlers::export_audit_pack),
+            "/projects/{project_id}/audit-pack",
+            get(handlers::get_audit_pack),
         )
         .route(
             "/projects/{project_id}/transactions",

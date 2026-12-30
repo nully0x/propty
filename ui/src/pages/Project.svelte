@@ -33,6 +33,7 @@
     transactionStatusLabel,
     type LedgerFilter,
   } from '../lib/ledger';
+  import { auditFilename, buildAuditCsv, buildAuditPdf, reportThemeFromCss } from '../lib/audit';
   import { roleIn, rolesIn, session } from '../lib/session.svelte';
   import Button from '../lib/ui/Button.svelte';
   import Field from '../lib/ui/Field.svelte';
@@ -179,11 +180,15 @@
     error = null;
     notice = null;
     try {
-      const file = await api.ledger.exportAuditPack(projectId, { format, includeVoided });
-      const url = URL.createObjectURL(file.blob);
+      const pack = await api.ledger.auditPack(projectId, { includeVoided });
+      const filename = auditFilename(pack, format);
+      const blob = format === 'csv'
+        ? new Blob([buildAuditCsv(pack)], { type: 'text/csv;charset=utf-8' })
+        : new Blob([buildAuditPdf(pack, reportThemeFromCss())], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = file.filename;
+      link.download = filename;
       document.body.appendChild(link);
       link.click();
       link.remove();

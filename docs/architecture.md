@@ -40,7 +40,7 @@ crates/core/        ids.rs      typed ids: UserId, WorkspaceId, ProjectId, Trans
 crates/identity/    Slice 01: auth, workspaces, roles, scoped invitations
 crates/projects/    Slice 02: projects, milestones, progress updates with media
 crates/http/        the HTTP contract every module shares: error body, Json, Path, Query, the session token
-crates/ledger/      Slice 03: two-way payment ledger; Slice 04: budget rollup and CSV/PDF audit pack
+crates/ledger/      Slice 03: two-way payment ledger; Slice 04: budget rollup and audit-pack data (UI renders CSV/PDF)
 crates/storage/     the shared StoragePort with LocalDisk and S3 adapters
 crates/assets/      Slice 05: handover vault and completed units   (reserved)
 crates/leasing/     Slice 06: tenants, leases, rent, maintenance   (reserved)

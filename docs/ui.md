@@ -241,6 +241,28 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.drawer-backdrop` / `.drawer` | the overlay and right-side drawer of a transaction detail |
 | `.proof-preview` | the inline receipt image inside the drawer        |
 
+### Audit reports
+
+`ui/src/lib/audit.ts` owns the CSV and PDF report templates. It takes the
+structured audit pack from `GET /api/v1/ledger/projects/{id}/audit-pack`
+and builds the files in the browser:
+
+- `buildAuditCsv(pack)` writes the RFC-4180 rows: Date, Reference,
+  Direction, Milestone, Description, Amount, Currency, Status, Created By,
+  Verified By, Verified At, Dispute Reason.
+- `buildAuditPdf(pack, theme)` lays out the header block, executive
+  summary, milestone table, chronological ledger table with maker/checker
+  names and status badges, and the footer disclaimer.
+- `auditFilename(pack, 'csv' | 'pdf')` builds
+  `propty-audit-<project-slug>-<YYYY-MM-DD>.<ext>`.
+- `reportThemeFromCss()` reads the light-theme design tokens from
+  `app.css` (`--ink`, `--slate`, `--line`, `--sheet`, `--patina`,
+  `--brass`, `--brick`). The PDF report follows the UI tokens instead of
+  carrying its own palette. The PDF uses standard Helvetica base fonts.
+
+The backend exposes no file renderer; changing report design or column
+layout is a UI change alone.
+
 ### Example: a page
 
 ```svelte

@@ -5,9 +5,7 @@ use propty_core::{
     TransactionId, TransactionStatus, UserId,
 };
 
-use crate::domain::{ProjectBudget, ProofAttachment};
-use crate::domain::{Transaction, TransactionEvent};
-use crate::ports::outbound::{AuditFormat, ExportedAudit};
+use crate::domain::{AuditPack, ProjectBudget, ProofAttachment, Transaction, TransactionEvent};
 
 #[derive(Clone)]
 pub struct ProofUpload {
@@ -62,9 +60,8 @@ pub struct TransactionDetail {
 }
 
 #[derive(Clone)]
-pub struct ExportAuditPack {
+pub struct GetAuditPack {
     pub project: ProjectId,
-    pub format: AuditFormat,
     pub include_voided: bool,
     pub status: Option<TransactionStatus>,
 }
@@ -124,9 +121,9 @@ pub trait LedgerUseCases: Send + Sync {
         caller: UserId,
         project: ProjectId,
     ) -> Result<ProjectBudget, AppError>;
-    async fn export_project_audit_pack(
+    async fn get_project_audit_pack(
         &self,
         caller: UserId,
-        request: ExportAuditPack,
-    ) -> Result<ExportedAudit, AppError>;
+        request: GetAuditPack,
+    ) -> Result<AuditPack, AppError>;
 }

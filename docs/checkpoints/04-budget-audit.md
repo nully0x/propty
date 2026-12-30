@@ -15,17 +15,18 @@ and the endpoints in [../api.md](../api.md).
       zero-budget division, currency guard. No framework imports.
 - [x] 2. Service: project header and milestone lookup, grouped ledger
       aggregation, summary use case, audit pack assembly with
-      `include_voided`/status filters, and the `AuditExportPort`.
-- [x] 3. Postgres aggregation (one grouped SQL query) and the CSV/PDF
-      export adapters; adapter seam tests against Postgres and the files.
-- [x] 4. HTTP: `/projects/{project_id}/summary` and
-      `/projects/{project_id}/export`, DTOs, errors, server wiring,
+      `include_voided`/status filters and readable names/events.
+- [x] 3. Postgres aggregation (one grouped SQL query) with exact minor-unit
+      seam tests against the repository.
+- [x] 4. HTTP data endpoints: `/projects/{project_id}/summary` and
+      `/projects/{project_id}/audit-pack`, DTOs, errors, server wiring,
       `api.md`, `e2e.sh`, and the curl run against the real server.
 - [x] 5. UI: budget banner and KPI cards, segmented progress bar,
-      milestone table, export controls with include-voided toggle, API
-      client and tests.
-- [x] 6. Browser run: live rollup after log and verify, CSV/PDF download,
-      access control, and release boot.
+      milestone table, export controls with include-voided toggle, and
+      UI-owned CSV/PDF report templates populated from the audit-pack
+      JSON (design tokens from `app.css`), plus API/report tests.
+- [x] 6. Browser run: live rollup after log and verify, CSV/PDF downloads
+      generated in the browser, access control, and release boot.
 
 ## Contracts
 
@@ -38,10 +39,11 @@ no session 401.
 | Method | Path | Result |
 | --- | --- | --- |
 | GET | `/projects/{project_id}/summary` | 200, overall KPIs and per-milestone breakdown |
-| GET | `/projects/{project_id}/export?format=csv\|pdf&include_voided=&status=` | 200, attachment bytes |
+| GET | `/projects/{project_id}/audit-pack?include_voided=&status=` | 200, structured report data (JSON) |
 
-The export filename is `propty-audit-<project-slug>-<YYYY-MM-DD>.<ext>`,
-with `text/csv` or `application/pdf`.
+The backend returns data only. The UI generates the downloadable files
+from that data: CSV filename `propty-audit-<project-slug>-<YYYY-MM-DD>.csv`
+and PDF filename `propty-audit-<project-slug>-<YYYY-MM-DD>.pdf`.
 
 ### Rollup rules
 
@@ -57,9 +59,11 @@ with `text/csv` or `application/pdf`.
 | milestone remaining | allocated budget minus verified paid for that milestone; null when no allocation |
 | amounts | every sum is integer minor units; no floating point in money |
 
-### Audit pack
+### Audit pack report templates (UI)
 
-The CSV has a header and one row per transaction: Date, Reference,
+The UI owns the CSV and PDF templates in `ui/src/lib/audit.ts` and
+populates them from the audit-pack JSON. The CSV has a header and one row
+per transaction: Date, Reference,
 Direction, Milestone, Description, Amount, Currency, Status, Created By,
 Verified By, Verified At, Dispute Reason. Fields with commas, quotes, or
 newlines are RFC-4180 quoted. The PDF is a multi-page Letter document with
@@ -76,43 +80,46 @@ dual-party sign-off on Propty."
 | The currency guard fails the whole rollup with 409 | Summing NGN and USD would be silently wrong; the caller sees the mismatch |
 | Milestone `remaining_budget` is null when the milestone has no allocated budget | There is no allocation to spend against; showing zero would hide that |
 | The requester and maker/checker names come from a narrow name lookup on the identity bridge | The ledger stores ids; the report needs readable names |
-| CSV and PDF renderers live in `adapters/export/` and implement a port | Swapping the PDF engine later touches one adapter |
-| The PDF is written by a small in-crate writer using standard PDF fonts | No PDF dependency is needed for a fixed report layout, and tests can read the uncompressed text |
-| Export uses a dedicated all-rows query filtered in the service | The list endpoint is paginated for the UI; the export must include every matching row |
+| The backend returns structured data; the UI renders CSV and PDF | Presentation layout and design belong to the UI, not the Rust domain/adapters. The backend stays a data source. |
+| The PDF writer lives in `ui/src/lib/audit.ts` and reads design tokens from `app.css` | The report follows the UI design interface instead of hard-coded backend styling, with no new dependency |
+| The audit-pack service assembles all rows and filters before returning | The UI needs the complete report data in one response, filtered by `include_voided`/`status` |
 | Voided transactions appear only with `include_voided=true` | The audit pack is a settled record by default; a full export is still one toggle away |
 
 ## Verification
 
-- `cargo test -p propty-ledger --lib`: 40 passed, including the pure
+- `cargo test -p propty-ledger --lib`: 36 passed, including the pure
   rollup (verified/pending/disputed/voided split, milestone breakdown,
   zero budget, currency mismatch, exact minor-unit sums) and the service
-  flows for summary and audit pack.
+  audit-pack flow with names, events, filters, and access control.
 - `cargo test -p propty-ledger --test api`: 8 passed, including the
-  summary/export route table, access control, live totals after verify,
-  CSV/PDF response headers and filenames, include-voided toggle, status
-  filter, and invalid format errors.
+  summary/audit-pack route table, access control, live totals after
+  verify, names and events on the wire, include-voided and status filters,
+  invalid status errors, and JSON responses without attachment headers.
 - `cargo test -p propty-ledger --test postgres`: 4 passed, including
   the grouped `SUM`/`COUNT` query by `(milestone_id, status)` with
   exact minor units and the batched event lookup.
 - `nix develop -c just fmt-check lint test ui-check ui-test`: passed
-  (core 15, http 2, identity 45, projects 64, storage 4, ledger 56,
-  server 33, UI 47 tests; clippy and svelte-check clean).
+  (core 15, http 2, identity 45, projects 64, storage 4, ledger 52,
+  server 33, UI 52 tests; clippy and svelte-check clean).
 - `just e2e` against a freshly built debug server on `:4001` with
-  `STORAGE_BACKEND=s3` and `migrations=3`: 75 checks passed, including
-  pending vs verified rollup, voided exclusion, CSV/PDF downloads,
-  `Content-Disposition` filename, and 401/404 access checks.
+  `STORAGE_BACKEND=s3` and `migrations=3`: 76 checks passed, including
+  pending vs verified rollup, voided exclusion, audit-pack JSON fields,
+  include-voided/status filters, and 401/404 access checks.
 - Release boot: `cargo build --release -p propty-server`, booted on
-  `:4002` with S3; health 200, `migrations=3`, summary without a
-  session 401, and the full e2e passed.
+  `:4002` with S3; health 200, `migrations=3`, and the full e2e passed
+  (76 checks).
+- UI report tests: 52 UI tests passed, including CSV quoting and columns,
+  audit-pack API parsing/query names, PDF sections/totals/names/status
+  badges/footer, PDF escaping, multi-page breaks, and filename slugs.
 - Browser (Firefox via `agent-browser`, real UI against `:4000` /
-  `:5173`): signed up developer and client, invited and accepted the
-  client into the workspace, created `Audit Villa` with a Foundation
-  milestone of NGN 500,000, logged `BROWSER-REF-1` as client, saw the
-  pending KPI and progress bar move without touching verified paid,
-  verified as developer, and saw verified paid 500,000, pending 0,
-  remaining 500,000, and the milestone row update; exported CSV and PDF
-  with and without `Include voided` and saw the success notices with no
-  error notices or failed requests.
+  `:5173`): signed in as the developer on `Audit Villa`, opened the
+  ledger with a verified `BROWSER-REF-1` entry, used **Export CSV** and
+  **Download PDF**. The CSV downloaded with the header and the verified
+  row (names, amount, timestamp); the PDF downloaded starting
+  `%PDF-1.4` with the report title, project, totals, maker/checker names,
+  `VERIFIED` badge, and footer disclaimer. The UI showed the success
+  notices with no error notices; design colors resolved from the
+  `app.css` tokens.
 
 ## Not built yet
 

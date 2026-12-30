@@ -504,28 +504,30 @@ ledger() {
     && echo "ok   a voided entry is counted and changes no money sum" \
     || { echo "FAIL voided summary: $body"; failures=$((failures + 1)); }
 
-  local hdr csv pdf
-  hdr=$(mktemp); csv=$(mktemp); pdf=$(mktemp)
-  out=$(curl -sS -D "$hdr" -o "$csv" -w '%{http_code} %{content_type}' -H "authorization: Bearer $client_token" "$api/projects/$project/export?format=csv")
-  if [ "$out" != "200 text/csv" ] || ! grep -q 'attachment; filename="propty-audit-ledger-villa-.*\.csv"' "$hdr" || ! grep -q '^Date,Reference,Direction,Milestone,Description,Amount,Currency,Status,Created By,Verified By,Verified At,Dispute Reason' "$csv" || ! grep -q 'BANK-REF-2' "$csv" || ! grep -q 'E2E Ledger Client' "$csv" || ! grep -q 'E2E Ledger Dev' "$csv" || grep -q 'VOID-REF' "$csv"; then
-    echo "FAIL ledger CSV export: $out"; failures=$((failures + 1))
+  out=$(curl -sS -w '\n%{http_code} %{content_type}' -H "authorization: Bearer $client_token" "$api/projects/$project/audit-pack?include_voided=false")
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200 application/json" ] || [[ "$body" != *'"project_name":"Ledger Villa"'* || "$body" != *'"requested_by":"E2E Ledger Client"'* || "$body" != *'"verified_paid":"650000.00"'* || "$body" != *'"created_by_name":"E2E Ledger Client"'* || "$body" != *'"acknowledged_by_name":"E2E Ledger Dev"'* || "$body" != *'"event_type":"verified"'* || "$body" == *'VOID-REF'* ]]; then
+    echo "FAIL audit pack ($code): $body"; failures=$((failures + 1))
   else
-    echo "ok   GET /projects/$project/export?format=csv -> 200 text/csv with names and no voided row"
+    echo "ok   GET /projects/$project/audit-pack -> 200 JSON with totals, names, events and no voided row"
   fi
-  curl -sS -o "$csv" -H "authorization: Bearer $client_token" "$api/projects/$project/export?format=csv&include_voided=true"
-  grep -q 'VOID-REF' "$csv" && echo "ok   include_voided=true adds the voided row" || { echo "FAIL include_voided CSV"; failures=$((failures + 1)); }
-  out=$(curl -sS -D "$hdr" -o "$pdf" -w '%{http_code} %{content_type}' -H "authorization: Bearer $token" "$api/projects/$project/export?format=pdf&include_voided=true")
-  if [ "$out" != "200 application/pdf" ] || ! grep -q 'attachment; filename="propty-audit-ledger-villa-.*\.pdf"' "$hdr" || ! head -c 8 "$pdf" | grep -q '%PDF-1.4' || ! grep -aq 'Propty Verified Ledger Report' "$pdf" || ! grep -aq '650000.00' "$pdf" || ! grep -aq 'E2E Ledger Client' "$pdf" || ! grep -aq 'E2E Ledger Dev' "$pdf" || ! grep -aq 'dual-party sign-off on Propty' "$pdf"; then
-    echo "FAIL ledger PDF export: $out"; failures=$((failures + 1))
+  out=$(authed GET "$api/projects/$project/audit-pack?include_voided=true" "$client_token"); body=$(head -n -1 <<<"$out")
+  [[ "$body" == *'VOID-REF'* ]] \
+    && echo "ok   audit-pack include_voided=true adds the voided row" \
+    || { echo "FAIL include_voided audit pack"; failures=$((failures + 1)); }
+  out=$(authed GET "$api/projects/$project/audit-pack?include_voided=true&status=verified" "$client_token"); body=$(head -n -1 <<<"$out")
+  if [[ "$body" == *'BANK-REF-2'* && "$body" != *'VOID-REF'* ]]; then
+    echo "ok   audit-pack status=verified filters the rows"
   else
-    echo "ok   GET /projects/$project/export?format=pdf -> 200 application/pdf with totals and names"
+    echo "FAIL audit-pack status filter: $body"; failures=$((failures + 1))
   fi
-  rm -f "$hdr" "$csv" "$pdf"
+  got=$(curl -sS -o /dev/null -w '%{http_code}' "$api/projects/$project/audit-pack")
+  [[ "$got" == "401" ]] && echo "ok   audit-pack without a session -> 401" || { echo "FAIL audit-pack without session: $got"; failures=$((failures + 1)); }
+  got=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $outsider_token" "$api/projects/$project/audit-pack")
+  [[ "$got" == "404" ]] && echo "ok   audit-pack from outside the workspace -> 404" || { echo "FAIL audit-pack outside workspace: $got"; failures=$((failures + 1)); }
 
   got=$(curl -sS -o /dev/null -w '%{http_code}' "$api/projects/$project/summary")
   [[ "$got" == "401" ]] && echo "ok   summary without a session -> 401" || { echo "FAIL summary without session: $got"; failures=$((failures + 1)); }
-  got=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $outsider_token" "$api/projects/$project/export?format=csv")
-  [[ "$got" == "404" ]] && echo "ok   export from outside the workspace -> 404" || { echo "FAIL export outside workspace: $got"; failures=$((failures + 1)); }
 
   out=$(authed POST "$api/transactions/$tx/void" "$client_token")
   [[ "$(tail -1 <<<"$out")" == "409" ]] && echo "ok   a verified entry refuses void -> 409" \

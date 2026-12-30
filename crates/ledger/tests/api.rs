@@ -11,7 +11,6 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use chrono::{DateTime, Duration};
 use propty_core::{AppError, MilestoneId, ProjectId, Role, UserId, WorkspaceId};
 use propty_ledger::LedgerService;
-use propty_ledger::adapters::export::AuditExporter;
 use propty_ledger::adapters::http::router;
 use propty_ledger::adapters::notify::LogNotifications;
 use propty_ledger::in_memory::{InMemory, MemoryStorage};
@@ -168,7 +167,6 @@ fn app() -> App {
         Arc::new(projects.clone()),
         Arc::new(MemoryStorage::default()),
         Arc::new(LogNotifications),
-        Arc::new(AuditExporter),
     );
     App {
         router: Router::new().nest(BASE, router(Arc::new(service), Arc::new(sessions.clone()))),
@@ -411,7 +409,7 @@ async fn every_route_rejects_a_missing_or_dead_session() {
         ("GET", format!("/projects/{}/summary", app.project.0), None),
         (
             "GET",
-            format!("/projects/{}/export?format=csv", app.project.0),
+            format!("/projects/{}/audit-pack?include_voided=true", app.project.0),
             None,
         ),
     ];
@@ -464,6 +462,22 @@ async fn the_role_table_holds_over_http_for_every_route() {
         ),
     ] {
         let checks = [
+            send(
+                &app,
+                "GET",
+                &format!("/projects/{}/summary", app.project.0),
+                None,
+                Some(token),
+            )
+            .await,
+            send(
+                &app,
+                "GET",
+                &format!("/projects/{}/audit-pack", app.project.0),
+                None,
+                Some(token),
+            )
+            .await,
             send(
                 &app,
                 "POST",
@@ -560,6 +574,24 @@ async fn the_role_table_holds_over_http_for_every_route() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{role:?}: {detail}");
+        let (status, _, summary) = send(
+            &app,
+            "GET",
+            &format!("/projects/{}/summary", app.project.0),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{role:?}: {summary}");
+        let (status, _, pack) = send(
+            &app,
+            "GET",
+            &format!("/projects/{}/audit-pack", app.project.0),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{role:?}: {pack}");
         let (status, _, _) = send_raw(
             &app,
             "GET",
@@ -1472,7 +1504,7 @@ async fn the_list_pages_filters_and_stays_in_its_scope() {
 }
 
 #[tokio::test]
-async fn the_summary_and_audit_export_show_live_totals_and_the_receipts() {
+async fn the_summary_and_audit_pack_show_live_totals_names_and_receipts() {
     let app = app();
     let client = member(&app, Role::Client, app.workspace);
     let developer = member(&app, Role::Developer, app.workspace);
@@ -1569,127 +1601,130 @@ async fn the_summary_and_audit_export_show_live_totals_and_the_receipts() {
     assert_eq!(summary["verified_paid"], "500000.00");
     assert_eq!(summary["remaining_budget"], "500000.00");
 
-    let (status, headers, bytes) = send_raw(
+    let (status, headers, pack) = send(
         &app,
         "GET",
-        &format!("{project}/export?format=csv"),
-        Vec::new(),
-        "application/json",
+        &format!("{project}/audit-pack?include_voided=false"),
+        None,
         Some(&client),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{pack}");
     assert_eq!(
         headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
-        Some("text/csv")
+        Some("application/json")
     );
-    let disposition = headers
-        .get(header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .expect("disposition");
-    assert!(
-        disposition.starts_with("attachment; filename=\"propty-audit-lekki-villa-"),
-        "{disposition}"
-    );
-    assert!(disposition.ends_with(".csv\""), "{disposition}");
-    let csv = String::from_utf8(bytes).expect("UTF-8");
-    assert!(csv.starts_with("Date,Reference,Direction,Milestone,Description,Amount,Currency,Status,Created By,Verified By,Verified At,Dispute Reason\r\n"));
-    assert!(csv.contains("BANK-REF-1"));
-    assert!(csv.contains("Ada Client"));
-    assert!(csv.contains("Grace Developer"));
-    assert!(csv.contains("500000.00"));
-    assert!(!csv.contains("VOID-REF"), "voided is excluded by default");
-    assert_eq!(csv.lines().count(), 2);
+    assert!(headers.get(header::CONTENT_DISPOSITION).is_none());
+    assert_eq!(pack["project_name"], "Lekki Villa");
+    assert_eq!(pack["project_location"], "Plot 7, Lekki");
+    assert_eq!(pack["project_status"], "in_progress");
+    assert!(pack["generated_at"].is_string());
+    assert_eq!(pack["requested_by"], "Ada Client");
+    assert_eq!(pack["summary"]["verified_paid"], "500000.00");
+    assert_eq!(pack["summary"]["remaining_budget"], "500000.00");
+    assert_eq!(pack["summary"]["milestones"][0]["title"], "Foundation");
+    assert_eq!(pack["summary"]["milestones"][0]["remaining_budget"], "0.00");
+    let transactions = pack["transactions"].as_array().expect("transactions");
+    assert_eq!(transactions.len(), 1, "voided is excluded by default");
+    let entry = &transactions[0];
+    assert_eq!(entry["transaction"]["id"], id);
+    assert_eq!(entry["transaction"]["payment_reference"], "BANK-REF-1");
+    assert_eq!(entry["transaction"]["amount"], "500000.00");
+    assert_eq!(entry["transaction"]["status"], "verified");
+    assert_eq!(entry["created_by_name"], "Ada Client");
+    assert_eq!(entry["acknowledged_by_name"], "Grace Developer");
+    let events = entry["events"].as_array().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event_type"], "created");
+    assert_eq!(events[1]["event_type"], "verified");
 
-    let (_, _, bytes) = send_raw(
+    let (status, _, pack) = send(
         &app,
         "GET",
-        &format!("{project}/export?format=csv&include_voided=true"),
-        Vec::new(),
-        "application/json",
-        Some(&client),
-    )
-    .await;
-    let csv = String::from_utf8(bytes).expect("UTF-8");
-    assert!(csv.contains("VOID-REF"));
-    assert_eq!(csv.lines().count(), 3);
-
-    let (_, _, bytes) = send_raw(
-        &app,
-        "GET",
-        &format!("{project}/export?format=csv&include_voided=true&status=verified"),
-        Vec::new(),
-        "application/json",
-        Some(&client),
-    )
-    .await;
-    let csv = String::from_utf8(bytes).expect("UTF-8");
-    assert!(csv.contains("BANK-REF-1"));
-    assert!(!csv.contains("VOID-REF"));
-    assert_eq!(csv.lines().count(), 2);
-
-    let (status, headers, bytes) = send_raw(
-        &app,
-        "GET",
-        &format!("{project}/export?format=pdf&include_voided=true"),
-        Vec::new(),
-        "application/json",
+        &format!("{project}/audit-pack?include_voided=true"),
+        None,
         Some(&developer),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{pack}");
+    let references: Vec<&str> = pack["transactions"]
+        .as_array()
+        .expect("transactions")
+        .iter()
+        .map(|entry| {
+            entry["transaction"]["payment_reference"]
+                .as_str()
+                .expect("ref")
+        })
+        .collect();
+    assert!(references.contains(&"BANK-REF-1"));
+    assert!(references.contains(&"VOID-REF"));
+    assert_eq!(references.len(), 2);
+
+    let (status, _, pack) = send(
+        &app,
+        "GET",
+        &format!("{project}/audit-pack?include_voided=true&status=verified"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pack}");
+    let transactions = pack["transactions"].as_array().expect("transactions");
+    assert_eq!(transactions.len(), 1);
     assert_eq!(
-        headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("application/pdf")
+        transactions[0]["transaction"]["payment_reference"],
+        "BANK-REF-1"
     );
-    let disposition = headers
-        .get(header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .expect("disposition");
-    assert!(
-        disposition.starts_with("attachment; filename=\"propty-audit-lekki-villa-"),
-        "{disposition}"
+
+    let (status, _, pack) = send(
+        &app,
+        "GET",
+        &format!("{project}/audit-pack"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pack}");
+    assert_eq!(
+        pack["transactions"].as_array().expect("transactions").len(),
+        1
     );
-    assert!(disposition.ends_with(".pdf\""), "{disposition}");
-    let pdf = String::from_utf8_lossy(&bytes);
-    assert!(pdf.starts_with("%PDF-1.4"));
-    for needle in [
-        "Propty Verified Ledger Report",
-        "Lekki Villa",
-        "Ada Client",
-        "Grace Developer",
-        "500000.00",
-        "VOID-REF",
-        "dual-party sign-off on Propty",
-    ] {
-        assert!(pdf.contains(needle), "pdf lacks {needle:?}");
-    }
 
     let (status, _, response) = send(
         &app,
         "GET",
-        &format!("{project}/export?format=xml"),
+        &format!("{project}/audit-pack?status=bogus"),
         None,
         Some(&client),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-    assert_eq!(response["error"]["code"], "bad_request");
-    assert_eq!(response["error"]["message"], "format must be csv or pdf");
+    assert_error(
+        status,
+        &response,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "status must be one of pending, verified, disputed, voided",
+        "invalid audit pack status",
+    );
     let (status, _, response) = send(
         &app,
         "GET",
-        &format!("{project}/export?include_voided=true"),
+        &format!("/projects/{}/audit-pack", Uuid::new_v4()),
         None,
         Some(&client),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-    assert_eq!(response["error"]["code"], "bad_request");
+    assert_error(
+        status,
+        &response,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "project not found",
+        "unknown project audit pack",
+    );
     let (status, _, response) = send(
         &app,
         "GET",

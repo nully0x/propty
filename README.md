@@ -159,7 +159,7 @@ Every domain crate has the same four parts: `domain`, `ports`, `service`,
 crates/core/       ids, types, AppError. No framework imports.
 crates/identity/   Slice 01: auth, workspaces, roles, scoped invitations
 crates/projects/   Slice 02: projects, milestones, progress updates with media
-crates/ledger/     Slice 03: two-way payment ledger; Slice 04: budget rollup and audit packs
+crates/ledger/     Slice 03: two-way payment ledger; Slice 04: budget rollup and audit-pack data
 crates/storage/    the shared storage port with LocalDisk and S3 adapters
 crates/http/       the shared HTTP contract: error body, extractors, session token
 crates/server/     the binary: config, state, pool and migrations, wiring, static assets

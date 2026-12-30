@@ -12,18 +12,24 @@ use uuid::Uuid;
 use crate::domain::*;
 use crate::ports::*;
 
-/// What a caller may do in a workspace.
+/// What a caller may do with projects in a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Access {
-    Writer,
-    Reader,
+    Developer,
+    Client,
 }
 
 impl Access {
-    fn write(self) -> Result<(), AppError> {
+    fn manage_project(self) -> Result<(), AppError> {
         match self {
-            Access::Writer => Ok(()),
-            Access::Reader => Err(AppError::Forbidden),
+            Access::Developer | Access::Client => Ok(()),
+        }
+    }
+
+    fn report(self) -> Result<(), AppError> {
+        match self {
+            Access::Developer => Ok(()),
+            Access::Client => Err(AppError::Forbidden),
         }
     }
 }
@@ -47,9 +53,10 @@ impl ProjectsService {
         }
     }
 
-    /// The caller's access to the workspace. One developer role is enough
-    /// to write; a client reads; other members get 403; a non-member gets
-    /// a 404 that hides the workspace.
+    /// The caller's access to the workspace. Developers and clients manage
+    /// projects and read the workspace; only developers report milestones,
+    /// updates and media. Other members get 403; a non-member gets a 404
+    /// that hides the workspace.
     async fn access(
         access: &dyn WorkspaceAccessPort,
         workspace: WorkspaceId,
@@ -57,10 +64,10 @@ impl ProjectsService {
     ) -> Result<Access, AppError> {
         let roles = access.roles_in(workspace, caller).await?;
         if roles.contains(&Role::Developer) {
-            return Ok(Access::Writer);
+            return Ok(Access::Developer);
         }
         if roles.contains(&Role::Client) {
-            return Ok(Access::Reader);
+            return Ok(Access::Client);
         }
         if roles.is_empty() {
             return Err(AppError::NotFound("workspace".into()));
@@ -157,7 +164,7 @@ impl ProjectsUseCases for ProjectsService {
         let mut tx = self.transactor.begin().await?;
         ProjectsService::access(self.access.as_ref(), workspace, caller)
             .await?
-            .write()?;
+            .manage_project()?;
         let name = validate_project_name(&request.name)?;
         let description = validate_project_description(&request.description)?;
         let location = validate_location(request.location.as_deref())?;
@@ -237,7 +244,7 @@ impl ProjectsUseCases for ProjectsService {
         let (project, access) =
             ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
                 .await?;
-        access.write()?;
+        access.manage_project()?;
         let name = request
             .name
             .as_deref()
@@ -327,7 +334,7 @@ impl ProjectsUseCases for ProjectsService {
         let (project, access) =
             ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
                 .await?;
-        access.write()?;
+        access.report()?;
         let title = validate_milestone_title(&request.title)?;
         let description = validate_milestone_description(&request.description)?;
         if let Some(order) = request.sequence_order {
@@ -388,7 +395,7 @@ impl ProjectsUseCases for ProjectsService {
         let (project, access) =
             ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
                 .await?;
-        access.write()?;
+        access.report()?;
         let title = request
             .title
             .as_deref()
@@ -447,7 +454,7 @@ impl ProjectsUseCases for ProjectsService {
         let (project, access) =
             ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
                 .await?;
-        access.write()?;
+        access.report()?;
         let title = validate_update_title(&request.title)?;
         let body = validate_body(&request.body)?;
         let now = Utc::now();
@@ -548,7 +555,7 @@ impl ProjectsUseCases for ProjectsService {
         let (project, access) =
             ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
                 .await?;
-        access.write()?;
+        access.report()?;
         check_open(project.status)?;
         let milestones = tx.list_project_milestones(project.id).await?;
         check_complete_order(&milestones, &order)?;
@@ -569,7 +576,7 @@ impl ProjectsUseCases for ProjectsService {
         let (project, access) =
             ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
                 .await?;
-        access.write()?;
+        access.report()?;
         let file = validated_upload(file)?;
         check_open(project.status)?;
         ProjectsService::update_of(&mut *tx, project.id, update).await?;
@@ -616,7 +623,7 @@ impl ProjectsUseCases for ProjectsService {
         let (attachment, project) = ProjectsService::attachment_project(&mut *tx, media).await?;
         ProjectsService::access(self.access.as_ref(), project.workspace_id, caller)
             .await?
-            .write()?;
+            .report()?;
         check_open(project.status)?;
         tx.delete_attachment(attachment.id).await?;
         tx.commit().await?;
@@ -1073,6 +1080,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_creates_edits_and_closes_a_project_but_does_not_report() {
+        let world = world();
+        let client = member(&world, Role::Client);
+        let s = &world.service;
+        let project = s
+            .create_project(client, world.workspace, create_project())
+            .await
+            .expect("a client creates a project");
+        assert_eq!(project.created_by, client);
+        assert_eq!(project.workspace_id, world.workspace);
+
+        let updated = s
+            .update_project(
+                client,
+                project.id,
+                UpdateProject {
+                    planned_budget: Some(90_000_000),
+                    start_date: Some(date(2)),
+                    target_completion_date: Some(date(11)),
+                    status: Some(ProjectStatus::InProgress),
+                    ..empty_patch()
+                },
+            )
+            .await
+            .expect("a client edits the project");
+        assert_eq!(
+            updated.project.planned_budget,
+            Money::new(90_000_000, ngn())
+        );
+        assert_eq!(updated.project.start_date, date(2));
+        assert_eq!(updated.project.target_completion_date, date(11));
+        assert_eq!(updated.project.status, ProjectStatus::InProgress);
+
+        assert_eq!(
+            code(
+                s.create_milestone(client, project.id, create_milestone())
+                    .await
+            ),
+            "forbidden"
+        );
+        assert_eq!(
+            code(
+                s.create_progress_update(client, project.id, create_update())
+                    .await
+            ),
+            "forbidden"
+        );
+
+        let completed = s
+            .update_project(
+                client,
+                project.id,
+                UpdateProject {
+                    status: Some(ProjectStatus::Completed),
+                    ..empty_patch()
+                },
+            )
+            .await
+            .expect("a client can complete the project");
+        assert_eq!(completed.project.status, ProjectStatus::Completed);
+        let archived = s
+            .update_project(
+                client,
+                project.id,
+                UpdateProject {
+                    status: Some(ProjectStatus::Archived),
+                    ..empty_patch()
+                },
+            )
+            .await
+            .expect("a client can archive the project");
+        assert_eq!(archived.project.status, ProjectStatus::Archived);
+    }
+
+    #[tokio::test]
     async fn the_role_table_governs_every_use_case() {
         struct Expected {
             create_project: &'static str,
@@ -1107,12 +1189,19 @@ mod tests {
         };
         let reads = "ok";
         let client = Expected {
+            create_project: "ok",
             list_projects: reads,
             get_project: reads,
+            update_project: "ok",
+            create_milestone: "forbidden",
             list_milestones: reads,
+            update_milestone: "forbidden",
+            create_update: "forbidden",
             list_updates: reads,
+            attach_media: "forbidden",
             download_media: reads,
-            ..all("forbidden")
+            reorder_milestones: "forbidden",
+            delete_media: "forbidden",
         };
 
         let cases = [
@@ -1298,7 +1387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_writes_nothing_even_when_the_body_is_wrong() {
+    async fn a_client_can_create_and_edit_but_reporting_writes_are_refused_before_validation() {
         let world = world();
         let project = seed_project(&world, ProjectStatus::InProgress).await;
         let milestone = seed_milestone(&world, project.id, "Foundation").await;
@@ -1313,8 +1402,26 @@ mod tests {
 
         let mut bad_project = create_project();
         bad_project.name = " ".into();
+        assert_eq!(
+            message(s.create_project(client, world.workspace, bad_project).await),
+            "name must be 1 to 120 characters",
+            "a client is authorized for project creation, so validation runs"
+        );
         let mut bad_project_patch = empty_patch();
         bad_project_patch.name = Some(String::new());
+        let error = s
+            .update_project(client, project.id, bad_project_patch)
+            .await
+            .expect_err("an invalid project update is refused");
+        assert_eq!(
+            error.parts(),
+            (
+                400,
+                "bad_request",
+                "name must be 1 to 120 characters".into()
+            )
+        );
+
         let mut bad_milestone = create_milestone();
         bad_milestone.title = " ".into();
         let mut bad_milestone_patch = empty_milestone_patch();
@@ -1323,19 +1430,7 @@ mod tests {
         bad_update.title = " ".into();
         let bad_upload = upload("fake.png", "image/png", b"<html>");
 
-        let cases: [(&str, Result<(), AppError>); 8] = [
-            (
-                "create project",
-                s.create_project(client, world.workspace, bad_project)
-                    .await
-                    .map(|_| ()),
-            ),
-            (
-                "update project",
-                s.update_project(client, project.id, bad_project_patch)
-                    .await
-                    .map(|_| ()),
-            ),
+        let cases: [(&str, Result<(), AppError>); 6] = [
             (
                 "create milestone",
                 s.create_milestone(client, project.id, bad_milestone)

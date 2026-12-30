@@ -220,12 +220,12 @@ curl -i -X POST localhost:4000/api/v1/identity/invitations/accept \
 Every path below is under `/projects` and needs a session. The caller's
 roles in the workspace decide the access:
 
-| Caller | Reads | Writes |
-| --- | --- | --- |
-| developer | yes | yes, while the project is open |
-| client | yes | no: 403 `forbidden` |
-| property manager, tenant | no: 403 `forbidden` | no: 403 `forbidden` |
-| not a member | 404 | 404 |
+| Caller | Reads | Project create/edit/status | Milestones, updates, media |
+| --- | --- | --- | --- |
+| developer | yes | yes, while the project is open | yes, while the project is open |
+| client | yes | yes, while the project is open | no: 403 `forbidden` |
+| property manager, tenant | no: 403 `forbidden` | no: 403 `forbidden` | no: 403 `forbidden` |
+| not a member | 404 | 404 | 404 |
 
 | Method | Path | Result |
 | --- | --- | --- |
@@ -244,8 +244,10 @@ roles in the workspace decide the access:
 | DELETE | `/media/{media_id}` | 204 |
 
 A body that does not parse is 400 for every caller. For a body that parses, a
-write is authorized before its fields are checked: a client, property manager,
-or tenant gets 403 and a non-member gets 404, whatever the fields hold. The
+write is authorized before its fields are checked: a property manager or
+tenant gets 403 and a non-member gets 404, whatever the fields hold. A client
+gets 403 on milestone, update, and media writes before validation, but a
+project create or `PATCH` is authorized for a client and then validated. The
 feed's `limit` and `cursor` are checked after the caller's read access.
 
 ### Shapes

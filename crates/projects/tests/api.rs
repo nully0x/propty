@@ -386,10 +386,10 @@ async fn the_role_table_holds_over_http() {
         StatusCode::NO_CONTENT, // delete
     ];
     let client = [
-        StatusCode::FORBIDDEN, // create
+        StatusCode::CREATED,   // create
         StatusCode::OK,        // list
         StatusCode::OK,        // get
-        StatusCode::FORBIDDEN, // patch
+        StatusCode::OK,        // patch
         StatusCode::FORBIDDEN, // create milestone
         StatusCode::OK,        // list milestones
         StatusCode::FORBIDDEN, // patch milestone
@@ -839,13 +839,87 @@ async fn the_developer_workflow_and_the_client_view() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "the client sees the photo");
+    let (status, _, created) = send(
+        &app,
+        "POST",
+        &format!("/workspaces/{}", app.workspace.0),
+        Some(project_body()),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a client creates a project: {created}"
+    );
+    let client_project = created["id"].as_str().expect("id").to_owned();
+    let (status, _, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({
+            "name": "Client Renamed",
+            "planned_budget": "1300000.00",
+            "start_date": "2026-02-01",
+            "target_completion_date": "2027-01-31",
+        })),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a client edits the project: {updated}"
+    );
+    assert_eq!(updated["name"], "Client Renamed");
+    assert_eq!(updated["planned_budget"], "1300000.00");
+    assert_eq!(updated["start_date"], "2026-02-01");
+    assert_eq!(updated["target_completion_date"], "2027-01-31");
+    let (status, _, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({ "status": "completed" })),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a client completes the project: {updated}"
+    );
+    assert_eq!(updated["status"], "completed");
+    let (status, _, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({ "status": "archived" })),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a client archives the project: {updated}"
+    );
+    assert_eq!(updated["status"], "archived");
+    let (status, _, response) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({ "name": "" })),
+        Some(&client),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "name must be 1 to 120 characters",
+        "a client's project edit is validated after authorization",
+    );
     for (method, path, body) in [
-        (
-            "POST",
-            format!("/workspaces/{}", app.workspace.0),
-            Some(project_body()),
-        ),
-        ("PATCH", format!("/{project}"), Some(json!({ "name": "x" }))),
         (
             "POST",
             format!("/{project}/milestones"),
@@ -861,7 +935,6 @@ async fn the_developer_workflow_and_the_client_view() {
             format!("/{project}/updates"),
             Some(json!({ "title": "x", "body": "y" })),
         ),
-        ("PATCH", format!("/{project}"), Some(json!({ "name": "" }))),
     ] {
         let (status, _, response) = send(&app, method, &path, body, Some(&client)).await;
         assert_error(

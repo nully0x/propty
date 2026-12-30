@@ -611,9 +611,25 @@ mod tests {
         .await;
         assert_eq!(
             status,
-            StatusCode::FORBIDDEN,
-            "the client's membership is read-only: {client_view}"
+            StatusCode::CREATED,
+            "the client creates a project: {client_view}"
         );
+        let client_project_id = field(&client_view, "id");
+        let (status, _, updated) = json_call(
+            &app,
+            "PATCH",
+            &format!("/api/v1/projects/{client_project_id}"),
+            Some(&client_cookie),
+            Some(serde_json::json!({ "planned_budget": "950000.00", "status": "in_progress" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the client edits the project: {updated}"
+        );
+        assert_eq!(updated["planned_budget"], "950000.00");
+        assert_eq!(updated["status"], "in_progress");
         let (status, _, listed) = json_call(
             &app,
             "GET",
@@ -623,7 +639,20 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "and the client reads: {listed}");
-        assert_eq!(listed.as_array().expect("an array").len(), 1);
+        assert_eq!(listed.as_array().expect("an array").len(), 2);
+        let (status, _, refused) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/projects/{project_id}/updates"),
+            Some(&client_cookie),
+            Some(serde_json::json!({ "title": "x", "body": "y" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "the client cannot post site progress: {refused}"
+        );
 
         let (status, headers, _) = json_call(
             &app,

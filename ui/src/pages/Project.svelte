@@ -34,7 +34,8 @@
     type LedgerFilter,
   } from '../lib/ledger';
   import { auditFilename, buildAuditCsv, buildAuditPdf, reportThemeFromCss } from '../lib/audit';
-  import { roleIn, rolesIn, session } from '../lib/session.svelte';
+  import { canManageProjects, canReportProgress } from '../lib/permissions';
+  import { rolesIn, session } from '../lib/session.svelte';
   import Button from '../lib/ui/Button.svelte';
   import Field from '../lib/ui/Field.svelte';
   import Lock from '../lib/ui/Lock.svelte';
@@ -106,8 +107,9 @@
   let includeVoided = $state(false);
   let exporting = $state(false);
 
-  const canWrite = $derived(project !== null && roleIn(project.workspaceId) === 'developer');
   const currentRoles = $derived(project ? rolesIn(project.workspaceId) : []);
+  const canManageProject = $derived(project !== null && canManageProjects(currentRoles));
+  const canReport = $derived(project !== null && canReportProgress(currentRoles));
   const currentUserId = $derived(session.user?.id ?? null);
   const canLedger = $derived(currentRoles.some((role) => role === 'developer' || role === 'client'));
   const locked = $derived(project?.status === 'completed' || project?.status === 'archived');
@@ -728,14 +730,14 @@
     <section class="card">
       <div class="card-head">
         <h2>Overview</h2>
-        {#if canWrite && !editing && !locked}
+        {#if canManageProject && !editing && !locked}
           <Button size="small" onclick={startEditing}>Edit details</Button>
         {/if}
       </div>
-      {#if locked && canWrite}
+      {#if locked && canManageProject}
         <p class="muted">A {projectStatusLabel(project.status).toLowerCase()} project is read-only. Change its status to edit it.</p>
       {/if}
-      {#if editing && canWrite}
+      {#if editing && canManageProject}
         <form onsubmit={saveDetails}>
           <Field label="Name">
             {#snippet children(id)}
@@ -799,7 +801,7 @@
           {/if}
         </dl>
       {/if}
-      {#if canWrite && !editing}
+      {#if canManageProject && !editing}
         <div class="divider"></div>
         <form class="form-row" onsubmit={changeStatus}>
           <Field label="Status">
@@ -819,14 +821,14 @@
     <section class="card">
       <div class="card-head">
         <h2>Milestones</h2>
-        {#if canWrite && !locked && !addingMilestone && editingMilestoneId === null}
+        {#if canReport && !locked && !addingMilestone && editingMilestoneId === null}
           <Button size="small" onclick={() => openMilestoneForm(null)}>Add milestone</Button>
         {/if}
       </div>
       {#if milestones.length === 0 && !addingMilestone}
         <div class="empty">
           <strong>No milestones yet.</strong>
-          {#if canWrite}
+          {#if canReport}
             <span>Add the first one to plan the work.</span>
           {:else}
             <span>You see them here once the developer plans them.</span>
@@ -874,7 +876,7 @@
                     {#if !milestone.targetDate && !milestone.allocatedBudget}No target date or budget yet{/if}
                   </p>
                   {#if milestone.description}<p>{milestone.description}</p>{/if}
-                  {#if canWrite && !locked}
+                  {#if canReport && !locked}
                     <div class="actions">
                       <Button size="small" disabled={busy || index === 0} onclick={() => move(milestone, -1)}>Move earlier</Button>
                       <Button size="small" disabled={busy || index === milestones.length - 1} onclick={() => move(milestone, 1)}>Move later</Button>
@@ -1117,7 +1119,7 @@
           </Field>
         </form>
       </div>
-      {#if canWrite && !locked}
+      {#if canReport && !locked}
         <form class="post" onsubmit={post}>
           <h3>Post update</h3>
           <Field label="Title">
@@ -1160,7 +1162,7 @@
       {#if items.length === 0}
         <div class="empty">
           <strong>No site updates yet.</strong>
-          {#if canWrite}
+          {#if canReport}
             <span>Post the first one above.</span>
           {:else}
             <span>You see them here once the developer posts.</span>
@@ -1190,7 +1192,7 @@
                         <a href={attachment.downloadUrl} download={attachment.fileName}>{attachment.fileName}</a>
                       {/if}
                       <span class="muted">{fileSizeLabel(attachment.fileSizeBytes)}</span>
-                      {#if canWrite && !locked}
+                      {#if canReport && !locked}
                         <Button size="small" variant="danger" disabled={busy} onclick={() => removeAttachment(attachment)}>Delete</Button>
                       {/if}
                     </li>

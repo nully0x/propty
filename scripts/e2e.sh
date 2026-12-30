@@ -204,7 +204,7 @@ projects() {
   local email="e2e-proj-$stamp@example.com" client_email="e2e-client-$stamp@example.com"
   local other_email="e2e-other-$stamp@example.com"
   local api="$base/api/v1/projects" idapi="$base/api/v1/identity"
-  local out code body token workspace project first second third update media client_token
+  local out code body token workspace project first second third update media client_token client_project
 
   out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
     -d "{\"email\":\"$email\",\"password\":\"$password\",\"full_name\":\"E2E Dev\",\"workspace_name\":\"E2E Homes\",\"starting_role\":\"developer\"}" -w '\n%{http_code}')
@@ -340,6 +340,32 @@ projects() {
   [[ "$download" == "200" ]] && echo "ok   the client downloads the photo -> 200" \
     || { echo "FAIL the client downloads the photo: $download"; failures=$((failures + 1)); }
 
+  out=$(authed POST "$api/workspaces/$workspace" "$client_token" '{"name":"Client Plot","description":"Owner land","planned_budget":"900000.00","currency":"NGN","start_date":"2026-03-01","target_completion_date":"2027-01-31"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); client_project=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$client_project" ] || [[ "$body" != *'"name":"Client Plot"'* || "$body" != *'"planned_budget":"900000.00"'* ]]; then
+    echo "FAIL client creates project ($code): $body"; failures=$((failures + 1)); return
+  fi
+  echo "ok   client creates a project -> 201"
+  out=$(authed PATCH "$api/$client_project" "$client_token" '{"name":"Client Plot Renamed","planned_budget":"950000.00","target_completion_date":"2027-02-28"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"name":"Client Plot Renamed"'* || "$body" != *'"planned_budget":"950000.00"'* || "$body" != *'"target_completion_date":"2027-02-28"'* ]]; then
+    echo "FAIL client edits project ($code): $body"; failures=$((failures + 1))
+  else
+    echo "ok   client edits budget and target dates -> 200"
+  fi
+  out=$(authed PATCH "$api/$client_project" "$client_token" '{"name":""}')
+  [[ "$(tail -1 <<<"$out")" == "400" && "$(head -n -1 <<<"$out")" == *'"code":"bad_request"'* ]] \
+    && echo "ok   a bad client project edit -> 400 after authorization" \
+    || { echo "FAIL bad client project edit: $out"; failures=$((failures + 1)); }
+  out=$(authed PATCH "$api/$client_project" "$client_token" '{"status":"completed"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  [[ "$code" == "200" && "$body" == *'"status":"completed"'* ]] && echo "ok   client marks the project completed -> 200" \
+    || { echo "FAIL client completes project ($code): $body"; failures=$((failures + 1)); }
+  out=$(authed PATCH "$api/$client_project" "$client_token" '{"status":"archived"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  [[ "$code" == "200" && "$body" == *'"status":"archived"'* ]] && echo "ok   client archives the project -> 200" \
+    || { echo "FAIL client archives project ($code): $body"; failures=$((failures + 1)); }
+
   local together; together=$(mktemp --suffix=.png)
   echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$together"
   out=$(curl -sS -X POST "$api/$project/updates" -H "authorization: Bearer $token" \
@@ -378,16 +404,15 @@ projects() {
     out=$(authed "$method" "$path" "$client_token" "$data")
     [ "$(tail -1 <<<"$out")" == "403" ] || { refused=$((refused + 1)); echo "  $method $path -> $(tail -1 <<<"$out")"; }
   done <<ROUTES
-POST $api/workspaces/$workspace {"name":"x","planned_budget":"1","currency":"NGN","start_date":"2026-01-15","target_completion_date":"2026-12-15"}
-PATCH $api/$project {"name":"x"}
 POST $api/$project/milestones {"title":"x"}
 PATCH $api/$project/milestones/$first {}
+PUT $api/$project/milestones/order {"milestone_ids":[]}
 POST $api/$project/updates {"title":"x","body":"y"}
 ROUTES
   if [ "$refused" -eq 0 ]; then
-    echo "ok   every write by the client -> 403"
+    echo "ok   every reporting write by the client -> 403"
   else
-    echo "FAIL $refused write(s) by the client were not refused"; failures=$((failures + 1))
+    echo "FAIL $refused reporting write(s) by the client were not refused"; failures=$((failures + 1))
   fi
 
   out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \

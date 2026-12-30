@@ -29,6 +29,11 @@ shell: the top bar, then one page.
 | `/workspaces/{id}/projects` | The projects of a workspace | `Projects.svelte` | a developer or a client of the workspace |
 | `/projects/{id}` | One project: overview, milestones, site feed, ledger | `Project.svelte` | a developer or a client of its workspace |
 
+On a project page both developers and clients see **Edit details** and the
+status form. Only a developer sees **Add milestone**, milestone edit/move
+controls, the site update form, and attachment delete controls; the ledger
+controls stay available to both roles.
+
 Every other path shows the home page. The server serves the entry page for
 every path that is not an asset, so a deep link works after a reload. A
 link with `data-nav` stays inside the app; the shell handles the click.

@@ -677,6 +677,33 @@ async fn discard(storage: &dyn StoragePort, media: &[MediaAttachment]) {
     }
 }
 
+#[async_trait]
+impl ProjectDirectory for ProjectsService {
+    async fn project_workspace(&self, project: ProjectId) -> Result<Option<WorkspaceId>, AppError> {
+        let mut tx = self.transactor.begin().await?;
+        let found = tx
+            .find_project(project)
+            .await?
+            .map(|project| project.workspace_id);
+        tx.commit().await?;
+        Ok(found)
+    }
+
+    async fn milestone_in_project(
+        &self,
+        project: ProjectId,
+        milestone: MilestoneId,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.transactor.begin().await?;
+        let found = tx
+            .find_milestone(milestone)
+            .await?
+            .is_some_and(|milestone| milestone.project_id == project);
+        tx.commit().await?;
+        Ok(found)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

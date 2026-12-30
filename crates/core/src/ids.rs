@@ -21,6 +21,7 @@ ids!(
     ProgressUpdateId,
     MediaAttachmentId,
     TransactionId,
+    TransactionEventId,
     AssetId,
     LeaseId,
 );

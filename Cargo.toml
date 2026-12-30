@@ -11,6 +11,8 @@ rust-version = "1.88"
 propty-core = { path = "crates/core" }
 propty-identity = { path = "crates/identity" }
 propty-projects = { path = "crates/projects" }
+propty-ledger = { path = "crates/ledger" }
+propty-storage = { path = "crates/storage" }
 propty-http = { path = "crates/http" }
 
 anyhow = "1"

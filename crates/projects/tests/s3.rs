@@ -9,12 +9,12 @@ use async_trait::async_trait;
 use chrono::NaiveDate;
 use propty_core::{AppError, Money, Role, UserId, WorkspaceId};
 use propty_projects::ProjectsService;
-use propty_projects::adapters::storage::{S3, S3Settings};
 use propty_projects::in_memory::InMemory;
 use propty_projects::ports::inbound::{
     CreateProgressUpdate, CreateProject, MediaUpload, ProjectsUseCases,
 };
 use propty_projects::ports::outbound::{StoragePort, WorkspaceAccessPort};
+use propty_storage::{S3, S3Settings};
 use s3::Bucket;
 use s3::creds::Credentials;
 use s3::region::Region;

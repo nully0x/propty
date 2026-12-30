@@ -585,6 +585,278 @@ curl -i -X DELETE -H 'authorization: Bearer $DEV' \
 | 409 | `conflict` | the project is `completed` or `archived` |
 
 
+## Ledger
+
+Every path below is under `/ledger` and needs a session. A caller must hold
+`developer` or `client` in the transaction's workspace; a property manager
+or tenant gets 403, and a non-member gets 404 `workspace not found`.
+
+The ledger is maker-checker: the creator of an entry never verifies or
+disputes it. The counterparty is the opposite role: a client-created entry is
+acted on by a developer, and a developer-created entry by a client.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| POST | `/projects/{project_id}/transactions` | 201, a pending transaction (JSON or multipart with a proof) |
+| GET | `/projects/{project_id}/transactions?status=&milestone_id=&direction=&limit=&cursor=` | 200, one page of the project ledger |
+| GET | `/transactions/{transaction_id}` | 200, the transaction with its event timeline |
+| POST | `/transactions/{transaction_id}/verify` | 200, the verified transaction |
+| POST | `/transactions/{transaction_id}/dispute` | 200, the disputed transaction |
+| PATCH | `/transactions/{transaction_id}/resubmit` | 200, the pending transaction (JSON or multipart with a new proof) |
+| POST | `/transactions/{transaction_id}/void` | 200, the voided transaction |
+| GET | `/transactions/{transaction_id}/proof` | 200, the proof file |
+
+A body that does not parse is 400 for every caller. For a body that parses, a
+request is authorized before its fields are checked. Invalid state
+transitions, maker-checker violations, and creator-only actions answer 409
+`conflict`.
+
+### State machine
+
+| From | Action | Actor | To |
+| --- | --- | --- | --- |
+| pending | verify | counterparty, not the creator | verified (terminal; stamps acknowledgement) |
+| pending | dispute | counterparty, not the creator | disputed (non-empty reason) |
+| pending | void | the creator | voided (terminal) |
+| disputed | resubmit | the creator | pending (clears dispute and acknowledgement) |
+| verified, voided | any action | anyone | 409 `conflict` |
+
+### Shapes
+
+A transaction:
+
+```json
+{
+  "id": "uuid",
+  "workspace_id": "uuid",
+  "scope_type": "project",
+  "scope_id": "uuid",
+  "milestone_id": "uuid or null",
+  "amount": "500000.00",
+  "currency": "NGN",
+  "direction": "payment_in",
+  "payment_reference": "BANK-REF-1",
+  "description": "First bank transfer",
+  "paid_at": "2026-03-01",
+  "proof": {
+    "file_name": "receipt.png",
+    "content_type": "image/png",
+    "file_size_bytes": 70,
+    "download_url": "/api/v1/ledger/transactions/uuid/proof"
+  },
+  "status": "pending",
+  "created_by_user_id": "uuid",
+  "created_by_role": "client",
+  "acknowledged_by_user_id": null,
+  "acknowledged_by_role": null,
+  "acknowledged_at": null,
+  "dispute_reason": null,
+  "created_at": "…",
+  "updated_at": "…"
+}
+```
+
+`proof` is `null` when no receipt was sent. Statuses are `pending`,
+`verified`, `disputed`, and `voided`. Directions are `payment_in`,
+`expense_out`, and `rent_payment` (reserved for Slice 06). Money is a decimal
+string with two fraction digits, like Projects.
+
+A transaction detail adds the event timeline:
+
+```json
+{
+  "...the transaction fields...": "…",
+  "events": [
+    {
+      "id": "uuid",
+      "transaction_id": "uuid",
+      "event_type": "created",
+      "actor_user_id": "uuid",
+      "actor_role": "client",
+      "note": null,
+      "created_at": "…"
+    }
+  ]
+}
+```
+
+Event types are `created`, `verified`, `disputed`, `resubmitted`, and
+`voided`, oldest first. A page of the ledger is
+`{"items":[ … ],"next_cursor":"…"}`, newest first (`created_at` descending,
+then `id` descending). `next_cursor` is `null` on the last page. `limit` is
+1 to 100 and 20 by default.
+
+### Log a transaction
+
+Send JSON when there is no receipt:
+
+```bash
+curl -i -X POST -H 'authorization: Bearer $CLIENT' \
+  localhost:4000/api/v1/ledger/projects/$PROJECT/transactions \
+  -H 'content-type: application/json' \
+  -d '{"amount":"500000.00","currency":"NGN","direction":"payment_in",
+       "payment_reference":"BANK-REF-1","description":"First transfer",
+       "paid_at":"2026-03-01","milestone_id":"…"}'
+```
+
+Send `multipart/form-data` to attach a receipt: one part named `transaction`
+with the JSON above and type `application/json`, and one optional part named
+`proof` with a file name and content type:
+
+```bash
+curl -i -X POST -H 'authorization: Bearer $CLIENT' \
+  localhost:4000/api/v1/ledger/projects/$PROJECT/transactions \
+  -F 'transaction={"amount":"500000.00","currency":"NGN","direction":"payment_in",
+       "payment_reference":"BANK-REF-1","description":"First transfer",
+       "paid_at":"2026-03-01"};type=application/json' \
+  -F 'proof=@receipt.png;type=image/png'
+```
+
+`milestone_id` and `description` are optional. `milestone_id` must belong to
+the project. The proof content type must be `image/jpeg`, `image/png`,
+`image/webp`, or `application/pdf`; the bytes must carry its signature; the
+file must be 1 byte to 10 MiB. The stored name is the base name of the file
+name in the part.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 201 | | stored as `pending`; a `created` event is written |
+| 400 | `bad_request` | a field is invalid, the proof type/signature is wrong, the proof is empty, or the multipart body is wrong |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the project or milestone is missing, or the caller is not a member |
+| 409 | `conflict` | the caller/role cannot hold a ledger entry |
+| 413 | `payload_too_large` | the proof is above 10 MiB, or the JSON body is above 1 MiB |
+
+### List the project ledger
+
+```bash
+curl -H 'authorization: Bearer $CLIENT' \
+  'localhost:4000/api/v1/ledger/projects/$PROJECT/transactions?status=pending&direction=payment_in&limit=20'
+```
+
+`status`, `milestone_id`, and `direction` filter. `limit` is 1 to 100. Send
+the last page's `next_cursor` as `cursor` to read the next page.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | one page |
+| 400 | `bad_request` | a filter value, `limit`, or `cursor` is invalid |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the project or milestone is missing, or the caller is not a member |
+
+### Read one transaction
+
+```bash
+curl -H 'authorization: Bearer $CLIENT' \
+  localhost:4000/api/v1/ledger/transactions/$TRANSACTION
+```
+
+200 with the transaction and its `events`. 403 for a property manager or
+tenant; 404 when the entry is missing or the caller is not a member.
+
+### Verify a pending entry
+
+```bash
+curl -i -X POST -H 'authorization: Bearer $DEV' \
+  localhost:4000/api/v1/ledger/transactions/$TRANSACTION/verify
+```
+
+The counterparty confirms receipt of the payment. The entry becomes
+`verified`, `acknowledged_by_user_id`, `acknowledged_by_role`, and
+`acknowledged_at` are stamped, and a `verified` event is written. The entry
+is locked forever: no edit, delete, or status change is allowed.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | verified |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the entry is missing or the caller is not a member |
+| 409 | `conflict` | the creator tries to verify, the caller is not the counterparty, or the entry is not pending |
+
+### Dispute a pending entry
+
+```bash
+curl -i -X POST -H 'authorization: Bearer $DEV' \
+  localhost:4000/api/v1/ledger/transactions/$TRANSACTION/dispute \
+  -H 'content-type: application/json' -d '{"reason":"wrong bank reference"}'
+```
+
+The counterparty rejects the entry. `reason` (also accepted as
+`dispute_reason`) must not be blank. The entry becomes `disputed` and the
+reason is kept on the entry and on the `disputed` event.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | disputed |
+| 400 | `bad_request` | the reason is missing or blank, or the body is wrong |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the entry is missing or the caller is not a member |
+| 409 | `conflict` | the creator tries to dispute, the caller is not the counterparty, or the entry is not pending |
+
+### Resubmit a disputed entry
+
+The creator amends the amount, payment reference, description, `paid_at`,
+and/or proof, then moves the entry back to `pending`. Send only the fields
+that change as JSON:
+
+```bash
+curl -i -X PATCH -H 'authorization: Bearer $CLIENT' \
+  localhost:4000/api/v1/ledger/transactions/$TRANSACTION/resubmit \
+  -H 'content-type: application/json' \
+  -d '{"amount":"650000.00","payment_reference":"BANK-REF-2","paid_at":"2026-03-02"}'
+```
+
+Or send `multipart/form-data` with one part named `resubmit` (the same JSON)
+and one optional part named `proof` to replace the receipt. Without a new
+proof the existing receipt stays. `dispute_reason` and acknowledgement are
+cleared, a `resubmitted` event is written, and the entry is `pending` again.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | pending again |
+| 400 | `bad_request` | a field or proof is invalid, or the body is wrong |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the entry is missing or the caller is not a member |
+| 409 | `conflict` | the caller is not the creator or the entry is not disputed |
+| 413 | `payload_too_large` | a proof is above 10 MiB, or the JSON body is above 1 MiB |
+
+### Void a pending entry
+
+```bash
+curl -i -X POST -H 'authorization: Bearer $CLIENT' \
+  localhost:4000/api/v1/ledger/transactions/$TRANSACTION/void
+```
+
+Only the creator can cancel an unacknowledged pending entry made in error.
+The entry becomes `voided` (terminal) and a `voided` event is written.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | voided |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the entry is missing or the caller is not a member |
+| 409 | `conflict` | the caller is not the creator or the entry is not pending |
+
+### Download a proof
+
+```bash
+curl -i -H 'authorization: Bearer $CLIENT' \
+  localhost:4000/api/v1/ledger/transactions/$TRANSACTION/proof -o receipt.png
+```
+
+200 with the stored bytes. The response carries the stored content type,
+`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src
+'none'; sandbox`, and `Cache-Control: private, no-store`. An image is
+`Content-Disposition: inline`; a PDF is `attachment`; the header file name
+is ASCII while the feed keeps accents.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | the file |
+| 401 | `unauthorized` | no session |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the entry or proof is missing, or the caller is not a member |
+
 ## Walkthrough
 
 ```bash

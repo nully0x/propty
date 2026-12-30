@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use propty_core::AppError;
 use tokio::task::spawn_blocking;
 
-use crate::ports::outbound::StoragePort;
+use crate::StoragePort;
 
 /// Files under one directory, one per key. A key is an attachment id, so a
 /// name is a plain file name and nothing can traverse out of the directory.
@@ -19,7 +19,7 @@ impl LocalDisk {
     }
 
     fn path(&self, key: &str) -> Result<PathBuf, AppError> {
-        super::check_key(key)?;
+        crate::check_key(key)?;
         Ok(self.root.join(key))
     }
 }

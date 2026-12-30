@@ -34,9 +34,13 @@ export async function signOut(): Promise<void> {
   session.memberships = [];
 }
 
+export function rolesIn(workspaceId: string): Role[] {
+  return session.memberships.filter((m) => m.workspaceId === workspaceId).map((m) => m.role);
+}
+
 /** The role the user holds in a workspace, or null outside it. */
 export function roleIn(workspaceId: string): Role | null {
-  const roles = session.memberships.filter((m) => m.workspaceId === workspaceId).map((m) => m.role);
+  const roles = rolesIn(workspaceId);
   if (roles.includes('developer')) return 'developer';
   return roles[0] ?? null;
 }

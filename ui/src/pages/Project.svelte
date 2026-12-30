@@ -10,6 +10,10 @@
     type ProgressUpdate,
     type Project,
     type ProjectStatus,
+    type Transaction,
+    type TransactionDetail,
+    type TransactionDirection,
+    type TransactionStatus,
   } from '../lib/api';
   import {
     acceptedUploadTypes,
@@ -20,14 +24,23 @@
     milestoneStatusLabel,
     projectStatusLabel,
   } from '../lib/projects';
-  import { roleIn } from '../lib/session.svelte';
+  import {
+    counterpartyRole,
+    ledgerFilters,
+    transactionDirectionLabel,
+    transactionEventLabel,
+    transactionStatusLabel,
+    type LedgerFilter,
+  } from '../lib/ledger';
+  import { roleIn, rolesIn, session } from '../lib/session.svelte';
   import Button from '../lib/ui/Button.svelte';
   import Field from '../lib/ui/Field.svelte';
+  import Lock from '../lib/ui/Lock.svelte';
   import Notice from '../lib/ui/Notice.svelte';
 
   let { projectId }: { projectId: string } = $props();
 
-  type Tab = 'overview' | 'milestones' | 'feed';
+  type Tab = 'overview' | 'milestones' | 'feed' | 'ledger';
 
   let project = $state<Project | null>(null);
   let milestones = $state<Milestone[]>([]);
@@ -63,7 +76,34 @@
   let recordedOn = $state('');
   let files = $state<FileList | undefined>(undefined);
 
+  let transactions = $state<Transaction[]>([]);
+  let ledgerFilter = $state<LedgerFilter>('all');
+  let ledgerCursor = $state<string | null>(null);
+  let ledgerLoaded = $state(false);
+  let ledgerBusy = $state(false);
+  let logOpen = $state(false);
+  let logDirection = $state<TransactionDirection>('payment_in');
+  let logAmount = $state('');
+  let logReference = $state('');
+  let logDescription = $state('');
+  let logPaidAt = $state(today());
+  let logMilestoneId = $state('');
+  let logProofFiles = $state<FileList | undefined>(undefined);
+  let detail = $state<TransactionDetail | null>(null);
+  let detailLoading = $state(false);
+  let disputeOpen = $state(false);
+  let disputeReason = $state('');
+  let resubmitOpen = $state(false);
+  let resubmitAmount = $state('');
+  let resubmitReference = $state('');
+  let resubmitDescription = $state('');
+  let resubmitPaidAt = $state('');
+  let resubmitProof = $state<FileList | undefined>(undefined);
+
   const canWrite = $derived(project !== null && roleIn(project.workspaceId) === 'developer');
+  const currentRoles = $derived(project ? rolesIn(project.workspaceId) : []);
+  const currentUserId = $derived(session.user?.id ?? null);
+  const canLedger = $derived(currentRoles.some((role) => role === 'developer' || role === 'client'));
   const locked = $derived(project?.status === 'completed' || project?.status === 'archived');
   const currencyCode = $derived(project?.currency);
   const statusOptions: ProjectStatus[] = ['planning', 'in_progress', 'on_hold', 'completed', 'archived'];
@@ -325,6 +365,234 @@
       busy = false;
     }
   }
+  async function openTab(next: Tab) {
+    tab = next;
+    if (next === 'ledger') {
+      await loadLedger(ledgerFilter);
+    } else {
+      closeDetail();
+    }
+  }
+
+  async function loadLedger(filter: LedgerFilter = ledgerFilter, cursor?: string) {
+    ledgerBusy = true;
+    error = null;
+    try {
+      const page = await api.ledger.listTransactions(projectId, {
+        status: filter === 'all' ? undefined : filter,
+        limit: 20,
+        cursor,
+      });
+      transactions = cursor ? [...transactions, ...page.items] : page.items;
+      ledgerCursor = page.nextCursor;
+      ledgerLoaded = true;
+    } catch (caught) {
+      error = failure(caught, 'The ledger was not loaded.');
+    } finally {
+      ledgerBusy = false;
+    }
+  }
+
+  async function setLedgerFilter(next: LedgerFilter) {
+    ledgerFilter = next;
+    await loadLedger(next);
+  }
+
+  async function loadMoreLedger() {
+    if (ledgerCursor) {
+      await loadLedger(ledgerFilter, ledgerCursor);
+    }
+  }
+
+  function isCreator(tx: Transaction): boolean {
+    return currentUserId !== null && tx.createdByUserId === currentUserId;
+  }
+
+  function isCounterparty(tx: Transaction): boolean {
+    if (tx.createdByUserId === currentUserId) return false;
+    if (tx.createdByRole !== 'developer' && tx.createdByRole !== 'client') return false;
+    return currentRoles.includes(counterpartyRole(tx.createdByRole));
+  }
+
+  async function refreshDetailIfOpen(id: string) {
+    if (!detail || detail.id !== id) return;
+    try {
+      detail = await api.ledger.getTransaction(id);
+    } catch (caught) {
+      detail = null;
+      error = failure(caught, 'The transaction was not loaded.');
+    }
+  }
+
+  async function openDetail(id: string, mode?: 'dispute' | 'resubmit') {
+    detailLoading = true;
+    error = null;
+    notice = null;
+    disputeOpen = false;
+    disputeReason = '';
+    resubmitOpen = false;
+    try {
+      const loaded = await api.ledger.getTransaction(id);
+      detail = loaded;
+      if (mode === 'dispute') {
+        disputeOpen = true;
+      } else if (mode === 'resubmit') {
+        startResubmit(loaded);
+      }
+    } catch (caught) {
+      detail = null;
+      error = failure(caught, 'The transaction was not loaded.');
+    } finally {
+      detailLoading = false;
+    }
+  }
+
+  function closeDetail() {
+    detail = null;
+    disputeOpen = false;
+    resubmitOpen = false;
+  }
+
+  function verifyCurrent() {
+    if (detail) void verifyEntry(detail.id);
+  }
+
+  function voidCurrent() {
+    if (detail) void voidEntry(detail.id);
+  }
+
+  function resubmitCurrent() {
+    if (detail) startResubmit(detail);
+  }
+
+  function startResubmit(tx: Transaction) {
+    resubmitAmount = tx.amount;
+    resubmitReference = tx.paymentReference;
+    resubmitDescription = tx.description;
+    resubmitPaidAt = tx.paidAt;
+    resubmitProof = undefined;
+    disputeOpen = false;
+    resubmitOpen = true;
+  }
+
+  async function submitLog(event: SubmitEvent) {
+    event.preventDefault();
+    if (!project) return;
+    ledgerBusy = true;
+    error = null;
+    notice = null;
+    try {
+      await api.ledger.logTransaction(
+        projectId,
+        {
+          amount: logAmount,
+          currency: project.currency,
+          direction: logDirection,
+          paymentReference: logReference,
+          description: logDescription || undefined,
+          paidAt: logPaidAt,
+          milestoneId: logMilestoneId || undefined,
+        },
+        logProofFiles?.[0],
+      );
+      logOpen = false;
+      logAmount = '';
+      logReference = '';
+      logDescription = '';
+      logMilestoneId = '';
+      logProofFiles = undefined;
+      logDirection = 'payment_in';
+      logPaidAt = today();
+      await loadLedger(ledgerFilter);
+      notice = 'Payment logged.';
+    } catch (caught) {
+      error = failure(caught, 'The payment was not logged.');
+    } finally {
+      ledgerBusy = false;
+    }
+  }
+
+  async function verifyEntry(id: string) {
+    ledgerBusy = true;
+    error = null;
+    notice = null;
+    try {
+      await api.ledger.verifyTransaction(id);
+      await loadLedger(ledgerFilter);
+      await refreshDetailIfOpen(id);
+      notice = 'Payment verified.';
+    } catch (caught) {
+      error = failure(caught, 'The payment was not verified.');
+    } finally {
+      ledgerBusy = false;
+    }
+  }
+
+  async function voidEntry(id: string) {
+    ledgerBusy = true;
+    error = null;
+    notice = null;
+    try {
+      await api.ledger.voidTransaction(id);
+      await loadLedger(ledgerFilter);
+      await refreshDetailIfOpen(id);
+      notice = 'Payment voided.';
+    } catch (caught) {
+      error = failure(caught, 'The payment was not voided.');
+    } finally {
+      ledgerBusy = false;
+    }
+  }
+
+  async function submitDispute(event: SubmitEvent) {
+    event.preventDefault();
+    if (!detail) return;
+    const id = detail.id;
+    ledgerBusy = true;
+    error = null;
+    notice = null;
+    try {
+      await api.ledger.disputeTransaction(id, disputeReason);
+      disputeOpen = false;
+      disputeReason = '';
+      await loadLedger(ledgerFilter);
+      await refreshDetailIfOpen(id);
+      notice = 'Payment disputed.';
+    } catch (caught) {
+      error = failure(caught, 'The payment was not disputed.');
+    } finally {
+      ledgerBusy = false;
+    }
+  }
+
+  async function submitResubmit(event: SubmitEvent) {
+    event.preventDefault();
+    if (!detail) return;
+    const id = detail.id;
+    ledgerBusy = true;
+    error = null;
+    notice = null;
+    try {
+      await api.ledger.resubmitTransaction(
+        id,
+        {
+          amount: resubmitAmount,
+          paymentReference: resubmitReference,
+          description: resubmitDescription,
+          paidAt: resubmitPaidAt,
+        },
+        resubmitProof?.[0],
+      );
+      resubmitOpen = false;
+      await loadLedger(ledgerFilter);
+      await refreshDetailIfOpen(id);
+      notice = 'Payment resubmitted.';
+    } catch (caught) {
+      error = failure(caught, 'The payment was not resubmitted.');
+    } finally {
+      ledgerBusy = false;
+    }
+  }
 </script>
 
 {#if !loaded}
@@ -345,9 +613,10 @@
   <Notice message={notice} tone="info" />
 
   <div class="tabs" role="tablist" aria-label="Project sections">
-    <button class="tab" type="button" role="tab" aria-selected={tab === 'overview'} onclick={() => (tab = 'overview')}>Overview</button>
-    <button class="tab" type="button" role="tab" aria-selected={tab === 'milestones'} onclick={() => (tab = 'milestones')}>Milestones</button>
-    <button class="tab" type="button" role="tab" aria-selected={tab === 'feed'} onclick={() => (tab = 'feed')}>Site feed</button>
+    <button class="tab" type="button" role="tab" aria-selected={tab === 'overview'} onclick={() => openTab('overview')}>Overview</button>
+    <button class="tab" type="button" role="tab" aria-selected={tab === 'milestones'} onclick={() => openTab('milestones')}>Milestones</button>
+    <button class="tab" type="button" role="tab" aria-selected={tab === 'feed'} onclick={() => openTab('feed')}>Site feed</button>
+    <button class="tab" type="button" role="tab" aria-selected={tab === 'ledger'} onclick={() => openTab('ledger')}>Ledger</button>
   </div>
 
   {#if tab === 'overview'}
@@ -547,6 +816,140 @@
         </ol>
       {/if}
     </section>
+  {:else if tab === 'ledger'}
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Ledger</h2>
+          <p class="muted">Payments and expenses, acknowledged by both sides.</p>
+        </div>
+        {#if canLedger}
+          <Button variant="primary" onclick={() => (logOpen = !logOpen)}>
+            {logOpen ? 'Close form' : 'Log payment'}
+          </Button>
+        {/if}
+      </div>
+
+      {#if logOpen && canLedger}
+        <form class="post" onsubmit={submitLog}>
+          <h3>Log payment</h3>
+          <div class="form-row">
+            <Field label="Direction">
+              {#snippet children(id)}
+                <select {id} bind:value={logDirection}>
+                  <option value="payment_in">Payment in</option>
+                  <option value="expense_out">Expense out</option>
+                </select>
+              {/snippet}
+            </Field>
+            <Field label={`Amount (${project.currency})`}>
+              {#snippet children(id)}
+                <input {id} bind:value={logAmount} inputmode="decimal" placeholder="500000.00" required />
+              {/snippet}
+            </Field>
+            <Field label="Payment reference">
+              {#snippet children(id)}
+                <input {id} bind:value={logReference} maxlength="255" required />
+              {/snippet}
+            </Field>
+          </div>
+          <Field label="Description">
+            {#snippet children(id)}
+              <textarea {id} bind:value={logDescription} rows="2"></textarea>
+            {/snippet}
+          </Field>
+          <div class="form-row">
+            <Field label="Paid on">
+              {#snippet children(id)}
+                <input {id} type="date" bind:value={logPaidAt} required />
+              {/snippet}
+            </Field>
+            <Field label="Milestone">
+              {#snippet children(id)}
+                <select {id} bind:value={logMilestoneId}>
+                  <option value="">None</option>
+                  {#each milestones as milestone (milestone.id)}
+                    <option value={milestone.id}>{milestone.title}</option>
+                  {/each}
+                </select>
+              {/snippet}
+            </Field>
+            <Field label="Receipt">
+              {#snippet children(id)}
+                <input {id} type="file" accept={acceptedUploadTypes.join(',')} bind:files={logProofFiles} />
+              {/snippet}
+            </Field>
+          </div>
+          <p class="muted">JPEG, PNG, WebP, or PDF. Up to 10 MB.</p>
+          <div><Button type="submit" variant="primary" disabled={ledgerBusy}>Log payment</Button></div>
+        </form>
+        <div class="divider"></div>
+      {/if}
+
+      <div class="pills" role="group" aria-label="Filter transactions">
+        {#each ledgerFilters as filter (filter.value)}
+          <button class="pill" type="button" aria-pressed={ledgerFilter === filter.value} onclick={() => setLedgerFilter(filter.value)}>
+            {filter.label}
+          </button>
+        {/each}
+      </div>
+
+      {#if !ledgerLoaded}
+        <p class="muted">Loading ledger</p>
+      {:else if transactions.length === 0}
+        <div class="empty">
+          <strong>No transactions here yet.</strong>
+          {#if canLedger}
+            <span>Select Log payment to record the first one.</span>
+          {:else}
+            <span>The ledger is empty for this filter.</span>
+          {/if}
+        </div>
+      {:else}
+        <ul class="ledger-list">
+          {#each transactions as tx (tx.id)}
+            <li class="ledger-item">
+              <div class="row">
+                <button class="ledger-link" type="button" onclick={() => openDetail(tx.id)}>
+                  <strong>{transactionDirectionLabel(tx.direction)} · {formatMoney(tx.amount, tx.currency)}</strong>
+                </button>
+                <span class="badge badge-{tx.status}">
+                  {#if tx.status === 'verified'}<Lock />{/if}
+                  {transactionStatusLabel(tx.status)}
+                </span>
+              </div>
+              <p class="muted">
+                {tx.paymentReference} · {formatDate(tx.paidAt)} ·
+                {tx.createdByRole === 'client' ? 'Logged by client' : 'Logged by developer'}
+              </p>
+              {#if tx.description}<p>{tx.description}</p>{/if}
+              {#if tx.milestoneId && milestoneTitles.get(tx.milestoneId)}
+                <p class="muted">Milestone: {milestoneTitles.get(tx.milestoneId)}</p>
+              {/if}
+              {#if tx.status === 'disputed' && tx.disputeReason}
+                <p class="alert alert-error" role="alert">Dispute: {tx.disputeReason}</p>
+              {/if}
+              <div class="actions">
+                <Button size="small" onclick={() => openDetail(tx.id)}>Open</Button>
+                {#if tx.status === 'pending' && isCounterparty(tx)}
+                  <Button size="small" disabled={ledgerBusy} onclick={() => verifyEntry(tx.id)}>Verify</Button>
+                  <Button size="small" variant="danger" disabled={ledgerBusy} onclick={() => openDetail(tx.id, 'dispute')}>Dispute</Button>
+                {/if}
+                {#if tx.status === 'pending' && isCreator(tx)}
+                  <Button size="small" variant="danger" disabled={ledgerBusy} onclick={() => voidEntry(tx.id)}>Void</Button>
+                {/if}
+                {#if tx.status === 'disputed' && isCreator(tx)}
+                  <Button size="small" disabled={ledgerBusy} onclick={() => openDetail(tx.id, 'resubmit')}>Amend &amp; Resubmit</Button>
+                {/if}
+              </div>
+            </li>
+          {/each}
+        </ul>
+        {#if ledgerCursor}
+          <div><Button size="small" onclick={loadMoreLedger} disabled={ledgerBusy}>Load more</Button></div>
+        {/if}
+      {/if}
+    </section>
   {:else}
     <section class="card">
       <div class="card-head">
@@ -652,5 +1055,145 @@
         {/if}
       {/if}
     </section>
+  {/if}
+
+  {#if detailLoading || detail}
+    <button type="button" class="drawer-backdrop" aria-label="Close transaction detail" onclick={closeDetail}></button>
+    <div class="drawer" role="dialog" aria-modal="true" aria-label="Transaction detail">
+      {#if detailLoading && !detail}
+        <p class="muted">Loading transaction</p>
+      {:else if detail}
+        <div class="drawer-head">
+          <div>
+            <h2>{transactionDirectionLabel(detail.direction)} · {formatMoney(detail.amount, detail.currency)}</h2>
+            <p class="muted">{transactionStatusLabel(detail.status)} · {formatDate(detail.paidAt)}</p>
+          </div>
+          <Button size="small" variant="quiet" onclick={closeDetail}>Close</Button>
+        </div>
+
+        <dl class="dl">
+          <dt>Payment reference</dt>
+          <dd>{detail.paymentReference}</dd>
+          <dt>Paid on</dt>
+          <dd>{formatDate(detail.paidAt)}</dd>
+          {#if detail.milestoneId}
+            <dt>Milestone</dt>
+            <dd>{milestoneTitles.get(detail.milestoneId) ?? detail.milestoneId}</dd>
+          {/if}
+          {#if detail.description}
+            <dt>Description</dt>
+            <dd>{detail.description}</dd>
+          {/if}
+          <dt>Logged by</dt>
+          <dd>{detail.createdByRole === 'client' ? 'Client' : 'Developer'}</dd>
+          {#if detail.acknowledgedByRole && detail.acknowledgedAt}
+            <dt>Acknowledged by</dt>
+            <dd>{detail.acknowledgedByRole === 'client' ? 'Client' : 'Developer'} · {formatDateTime(detail.acknowledgedAt)}</dd>
+          {/if}
+        </dl>
+
+        {#if detail.disputeReason}
+          <p class="alert alert-error" role="alert">Dispute: {detail.disputeReason}</p>
+        {/if}
+
+        {#if detail.proof}
+          <div class="stack">
+            <h3>Proof</h3>
+            {#if detail.proof.contentType.startsWith('image/')}
+              <img class="proof-preview" src={detail.proof.downloadUrl} alt={detail.proof.fileName} />
+            {/if}
+            <p>
+              <a href={detail.proof.downloadUrl} download={detail.proof.fileName}>{detail.proof.fileName}</a>
+              <span class="muted">{fileSizeLabel(detail.proof.fileSizeBytes)}</span>
+            </p>
+          </div>
+        {/if}
+
+        {#if canLedger}
+          <div class="actions">
+            {#if detail.status === 'pending' && isCounterparty(detail)}
+              <Button disabled={ledgerBusy} onclick={verifyCurrent}>Verify</Button>
+              <Button variant="danger" disabled={ledgerBusy} onclick={() => { disputeOpen = true; disputeReason = ''; }}>Dispute</Button>
+            {/if}
+            {#if detail.status === 'pending' && isCreator(detail)}
+              <Button variant="danger" disabled={ledgerBusy} onclick={voidCurrent}>Void</Button>
+            {/if}
+            {#if detail.status === 'disputed' && isCreator(detail)}
+              <Button disabled={ledgerBusy} onclick={resubmitCurrent}>Amend &amp; Resubmit</Button>
+            {/if}
+          </div>
+        {/if}
+
+        {#if disputeOpen && detail.status === 'pending' && isCounterparty(detail)}
+          <form class="post" onsubmit={submitDispute}>
+            <h3>Dispute payment</h3>
+            <Field label="Why is this wrong?">
+              {#snippet children(id)}
+                <textarea {id} bind:value={disputeReason} rows="3" required></textarea>
+              {/snippet}
+            </Field>
+            <div class="actions">
+              <Button type="submit" variant="primary" disabled={ledgerBusy}>Submit dispute</Button>
+              <Button size="small" variant="quiet" onclick={() => (disputeOpen = false)}>Cancel</Button>
+            </div>
+          </form>
+        {/if}
+
+        {#if resubmitOpen && detail.status === 'disputed' && isCreator(detail)}
+          <form class="post" onsubmit={submitResubmit}>
+            <h3>Amend &amp; resubmit</h3>
+            <div class="form-row">
+              <Field label="Amount">
+                {#snippet children(id)}
+                  <input {id} bind:value={resubmitAmount} inputmode="decimal" required />
+                {/snippet}
+              </Field>
+              <Field label="Payment reference">
+                {#snippet children(id)}
+                  <input {id} bind:value={resubmitReference} maxlength="255" required />
+                {/snippet}
+              </Field>
+            </div>
+            <Field label="Description">
+              {#snippet children(id)}
+                <textarea {id} bind:value={resubmitDescription} rows="2"></textarea>
+              {/snippet}
+            </Field>
+            <div class="form-row">
+              <Field label="Paid on">
+                {#snippet children(id)}
+                  <input {id} type="date" bind:value={resubmitPaidAt} required />
+                {/snippet}
+              </Field>
+              <Field label="New receipt (optional)">
+                {#snippet children(id)}
+                  <input {id} type="file" accept={acceptedUploadTypes.join(',')} bind:files={resubmitProof} />
+                {/snippet}
+              </Field>
+            </div>
+            <div class="actions">
+              <Button type="submit" variant="primary" disabled={ledgerBusy}>Resubmit</Button>
+              <Button size="small" variant="quiet" onclick={() => (resubmitOpen = false)}>Cancel</Button>
+            </div>
+          </form>
+        {/if}
+
+        <div>
+          <h3>Audit trail</h3>
+          <ol class="audit">
+            {#each detail.events as event (event.id)}
+              <li>
+                <div class="row">
+                  <strong>{transactionEventLabel(event.eventType)}</strong>
+                  <span class="muted">{formatDateTime(event.createdAt)}</span>
+                </div>
+                <span class="muted">By {event.actorRole === 'client' ? 'client' : 'developer'}</span>
+                {#if event.note}<p>{event.note}</p>{/if}
+              </li>
+            {/each}
+          </ol>
+        </div>
+      {/if}
+    </div>
   {/if}
 {/if}

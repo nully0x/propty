@@ -1582,6 +1582,25 @@ version = "0.1.0"
 [[package]]
 name = "propty-ledger"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "propty-core",
+ "propty-http",
+ "propty-ledger",
+ "propty-storage",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "propty-projects"
@@ -1595,6 +1614,7 @@ dependencies = [
  "propty-core",
  "propty-http",
  "propty-projects",
+ "propty-storage",
  "rust-s3",
  "serde",
  "serde_json",
@@ -1619,7 +1639,9 @@ dependencies = [
  "propty-core",
  "propty-http",
  "propty-identity",
+ "propty-ledger",
  "propty-projects",
+ "propty-storage",
  "rust-embed",
  "serde",
  "serde_json",
@@ -1629,6 +1651,18 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "propty-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "propty-core",
+ "rust-s3",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

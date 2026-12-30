@@ -14,18 +14,23 @@ use propty_identity::IdentityService;
 use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
 use propty_identity::adapters::http::{CookieOptions, router as identity_router};
 use propty_identity::adapters::postgres::Postgres as IdentityStore;
+use propty_ledger::LedgerService;
+use propty_ledger::adapters::http::router as ledger_router;
+use propty_ledger::adapters::notify::LogNotifications;
+use propty_ledger::adapters::postgres::Postgres as LedgerStore;
+use propty_projects::ProjectDirectory;
 use propty_projects::ProjectsService;
 use propty_projects::adapters::http::router as projects_router;
 use propty_projects::adapters::postgres::Postgres as ProjectStore;
-use propty_projects::adapters::storage::{LocalDisk, S3, S3Settings};
 use propty_projects::ports::outbound::StoragePort;
+use propty_storage::{LocalDisk, S3, S3Settings};
 use serde::Serialize;
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
-use crate::access::IdentityAccess;
+use crate::access::{IdentityAccess, ProjectDirectoryBridge};
 use crate::config::{Config, StorageSettings, load_env_file};
 use crate::state::AppState;
 
@@ -100,13 +105,26 @@ async fn main() -> anyhow::Result<()> {
         ),
     };
     tracing::info!(backend = ?config.storage_backend, "storage ready");
-    let projects = Arc::new(ProjectsService::new(
-        Arc::new(ProjectStore::new(db)),
+    let projects_service = Arc::new(ProjectsService::new(
+        Arc::new(ProjectStore::new(db.clone())),
         access,
+        storage.clone(),
+    ));
+    let project_directory: Arc<dyn ProjectDirectory> = projects_service.clone();
+    let projects: Arc<dyn propty_projects::ProjectsUseCases> = projects_service;
+    let ledger = Arc::new(LedgerService::new(
+        Arc::new(LedgerStore::new(db)),
+        Arc::new(IdentityAccess(identity.clone())),
+        Arc::new(ProjectDirectoryBridge(project_directory)),
         storage,
+        Arc::new(LogNotifications),
     ));
     let app = router(
-        AppState { identity, projects },
+        AppState {
+            identity,
+            projects,
+            ledger,
+        },
         CookieOptions {
             secure: config.cookie_secure,
         },
@@ -127,7 +145,9 @@ async fn main() -> anyhow::Result<()> {
 /// The API under `/api/v1`, plus the UI for every other path.
 fn router(state: AppState, cookies: CookieOptions) -> Router {
     // The session port the projects handlers use is identity's own resolver.
-    let sessions: Arc<dyn propty_projects::ports::outbound::SessionResolver> =
+    let project_sessions: Arc<dyn propty_projects::ports::outbound::SessionResolver> =
+        Arc::new(IdentityAccess(state.identity.clone()));
+    let ledger_sessions: Arc<dyn propty_ledger::ports::outbound::SessionResolver> =
         Arc::new(IdentityAccess(state.identity.clone()));
     Router::new()
         .route("/api/v1/health", get(health))
@@ -137,7 +157,11 @@ fn router(state: AppState, cookies: CookieOptions) -> Router {
         )
         .nest(
             "/api/v1/projects",
-            projects_router(state.projects.clone(), sessions),
+            projects_router(state.projects.clone(), project_sessions),
+        )
+        .nest(
+            "/api/v1/ledger",
+            ledger_router(state.ledger.clone(), ledger_sessions),
         )
         .fallback(static_assets::serve)
 }
@@ -158,8 +182,8 @@ mod tests {
     use axum::response::Response;
     use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
     use propty_identity::in_memory::InMemory;
-    use propty_projects::adapters::storage::LocalDisk;
     use propty_projects::in_memory::InMemory as ProjectMemory;
+    use propty_storage::LocalDisk;
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -175,12 +199,25 @@ mod tests {
             Arc::new(ArgonHasher),
             Arc::new(RandomTokens),
         ));
-        let projects: Arc<dyn propty_projects::ProjectsUseCases> = Arc::new(ProjectsService::new(
+        let projects_service = Arc::new(ProjectsService::new(
             Arc::new(ProjectMemory::default()),
             Arc::new(IdentityAccess(identity.clone())),
-            Arc::new(LocalDisk::new(folder)),
+            Arc::new(LocalDisk::new(folder.clone())),
         ));
-        AppState { identity, projects }
+        let directory: Arc<dyn propty_projects::ProjectDirectory> = projects_service.clone();
+        let projects: Arc<dyn propty_projects::ProjectsUseCases> = projects_service;
+        let ledger: Arc<dyn propty_ledger::LedgerUseCases> = Arc::new(LedgerService::new(
+            Arc::new(propty_ledger::in_memory::InMemory::default()),
+            Arc::new(IdentityAccess(identity.clone())),
+            Arc::new(ProjectDirectoryBridge(directory)),
+            Arc::new(LocalDisk::new(folder)),
+            Arc::new(LogNotifications),
+        ));
+        AppState {
+            identity,
+            projects,
+            ledger,
+        }
     }
 
     fn state() -> AppState {
@@ -453,6 +490,22 @@ mod tests {
 
     fn field(value: &Value, name: &str) -> String {
         value[name].as_str().expect(name).to_owned()
+    }
+
+    #[tokio::test]
+    async fn the_ledger_routes_are_mounted() {
+        let response = send(
+            "GET",
+            "/api/v1/ledger/transactions/00000000-0000-4000-8000-000000000000",
+        )
+        .await;
+        assert_json(
+            response,
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"code":"unauthorized","message":"authentication required"}}"#,
+            "/api/v1/ledger/transactions/{id}",
+        )
+        .await;
     }
 
     #[tokio::test]

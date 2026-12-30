@@ -17,7 +17,8 @@ use crate::adapters::http::dto::*;
 use crate::adapters::http::extractors::{CurrentUser, Json, Path, Query};
 use crate::domain::MAX_FILE_SIZE_BYTES;
 use crate::ports::inbound::{
-    LedgerUseCases, ListTransactions, LogTransaction, ProofUpload, ResubmitTransaction,
+    GetAuditPack, LedgerUseCases, ListTransactions, LogTransaction, ProofUpload,
+    ResubmitTransaction,
 };
 
 type Ledger = Arc<dyn LedgerUseCases>;
@@ -353,6 +354,37 @@ pub async fn proof(
     Path(transaction): Path<Uuid>,
 ) -> Result<Response, Rejection> {
     download_proof(current, State(ledger), Path(transaction)).await
+}
+
+pub async fn get_budget_summary(
+    current: CurrentUser,
+    State(ledger): State<Ledger>,
+    Path(project): Path<Uuid>,
+) -> Result<Json<BudgetSummaryResponse>, Rejection> {
+    let budget = ledger
+        .get_project_budget_summary(current.user_id, propty_core::ProjectId(project))
+        .await?;
+    Ok(Json(budget.into()))
+}
+
+pub async fn get_audit_pack(
+    current: CurrentUser,
+    State(ledger): State<Ledger>,
+    Path(project): Path<Uuid>,
+    Query(query): Query<AuditPackQuery>,
+) -> Result<Json<AuditPackResponse>, Rejection> {
+    let status = query.status.as_deref().map(parse_status).transpose()?;
+    let pack = ledger
+        .get_project_audit_pack(
+            current.user_id,
+            GetAuditPack {
+                project: propty_core::ProjectId(project),
+                include_voided: query.include_voided,
+                status,
+            },
+        )
+        .await?;
+    Ok(Json(pack.into()))
 }
 
 fn header_file_name(name: &str) -> String {

@@ -225,6 +225,12 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.grid`        | a list of cards that wraps from one to three across        |
 | `.project`     | a `.card` that is a link, for the project list            |
 | `.progress`    | a progress bar with one `span` whose `width` is a percentage |
+| `.budget-summary` | the budget rollup card at the top of a project page |
+| `.kpi-grid` / `.kpi` | four KPI cells; use `.kpi-label`, `.kpi-value`, and `.kpi-note` inside, with `.kpi-verified`, `.kpi-pending`, or `.kpi-negative` on a value |
+| `.budget-bar`  | the segmented funding bar; two spans use `.budget-bar-verified` and `.budget-bar-pending` |
+| `.budget-panel` | the milestone budget table and export controls inside the ledger tab |
+| `.export-controls` / `.export-toggle` | the include-voided checkbox and export buttons |
+| `.budget-table` / `.num` | the milestone budget table; right-align and monospace amounts with `.num` |
 | `.milestones` / `.milestone` | an ordered list of milestone rows with a number |
 | `.post`        | the form that posts a site update, inside a card           |
 | `.timeline` / `.entry` | the site feed: a line on the left, one entry per update |
@@ -234,6 +240,28 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.audit`       | the chronological event list inside a transaction drawer |
 | `.drawer-backdrop` / `.drawer` | the overlay and right-side drawer of a transaction detail |
 | `.proof-preview` | the inline receipt image inside the drawer        |
+
+### Audit reports
+
+`ui/src/lib/audit.ts` owns the CSV and PDF report templates. It takes the
+structured audit pack from `GET /api/v1/ledger/projects/{id}/audit-pack`
+and builds the files in the browser:
+
+- `buildAuditCsv(pack)` writes the RFC-4180 rows: Date, Reference,
+  Direction, Milestone, Description, Amount, Currency, Status, Created By,
+  Verified By, Verified At, Dispute Reason.
+- `buildAuditPdf(pack, theme)` lays out the header block, executive
+  summary, milestone table, chronological ledger table with maker/checker
+  names and status badges, and the footer disclaimer.
+- `auditFilename(pack, 'csv' | 'pdf')` builds
+  `propty-audit-<project-slug>-<YYYY-MM-DD>.<ext>`.
+- `reportThemeFromCss()` reads the light-theme design tokens from
+  `app.css` (`--ink`, `--slate`, `--line`, `--sheet`, `--patina`,
+  `--brass`, `--brick`). The PDF report follows the UI tokens instead of
+  carrying its own palette. The PDF uses standard Helvetica base fonts.
+
+The backend exposes no file renderer; changing report design or column
+layout is a UI change alone.
 
 ### Example: a page
 

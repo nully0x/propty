@@ -1,12 +1,11 @@
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use propty_core::{
-    AppError, LedgerScopeType, MilestoneId, Money, ScopeId, TransactionDirection, TransactionId,
-    TransactionStatus, UserId,
+    AppError, LedgerScopeType, MilestoneId, Money, ProjectId, ScopeId, TransactionDirection,
+    TransactionId, TransactionStatus, UserId,
 };
 
-use crate::domain::ProofAttachment;
-use crate::domain::{Transaction, TransactionEvent};
+use crate::domain::{AuditPack, ProjectBudget, ProofAttachment, Transaction, TransactionEvent};
 
 #[derive(Clone)]
 pub struct ProofUpload {
@@ -60,6 +59,13 @@ pub struct TransactionDetail {
     pub events: Vec<TransactionEvent>,
 }
 
+#[derive(Clone)]
+pub struct GetAuditPack {
+    pub project: ProjectId,
+    pub include_voided: bool,
+    pub status: Option<TransactionStatus>,
+}
+
 #[derive(Debug)]
 pub struct ProofDownload {
     pub proof: ProofAttachment,
@@ -110,4 +116,14 @@ pub trait LedgerUseCases: Send + Sync {
         caller: UserId,
         transaction: TransactionId,
     ) -> Result<ProofDownload, AppError>;
+    async fn get_project_budget_summary(
+        &self,
+        caller: UserId,
+        project: ProjectId,
+    ) -> Result<ProjectBudget, AppError>;
+    async fn get_project_audit_pack(
+        &self,
+        caller: UserId,
+        request: GetAuditPack,
+    ) -> Result<AuditPack, AppError>;
 }

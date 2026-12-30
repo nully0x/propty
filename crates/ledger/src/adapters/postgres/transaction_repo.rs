@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use propty_core::{
-    AppError, MilestoneId, Money, ScopeId, TransactionEventId, TransactionId, TransactionStatus,
-    UserId, WorkspaceId,
+    AppError, LedgerScopeType, MilestoneId, Money, ScopeId, TransactionEventId, TransactionId,
+    TransactionStatus, UserId, WorkspaceId,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -11,7 +11,7 @@ use crate::adapters::postgres::{
     PgTx, db_error, event_type, money, role, scope_type, transaction_direction, transaction_status,
 };
 use crate::domain::{ProofAttachment, Transaction, TransactionEvent};
-use crate::ports::outbound::{TransactionQuery, TransactionRepository};
+use crate::ports::outbound::{LedgerBucket, TransactionQuery, TransactionRepository};
 
 #[derive(FromRow)]
 struct TransactionRow {
@@ -293,6 +293,65 @@ impl TransactionRepository for PgTx {
              order by created_at asc, id asc",
         )
         .bind(transaction.0)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn aggregate_scope(
+        &mut self,
+        workspace_id: WorkspaceId,
+        scope_type: LedgerScopeType,
+        scope_id: ScopeId,
+    ) -> Result<Vec<LedgerBucket>, AppError> {
+        #[derive(FromRow)]
+        struct BucketRow {
+            milestone_id: Option<Uuid>,
+            status: String,
+            currency: String,
+            total: String,
+            count: i64,
+        }
+        let rows: Vec<BucketRow> = sqlx::query_as(
+            "select milestone_id, status::text as status, currency,
+                    sum(amount)::text as total, count(*)::bigint as count
+             from transactions
+             where workspace_id = $1 and scope_type = $2::ledger_scope_type and scope_id = $3
+             group by milestone_id, status, currency",
+        )
+        .bind(workspace_id.0)
+        .bind(scope_type.as_str())
+        .bind(scope_id.0)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(LedgerBucket {
+                    milestone_id: row.milestone_id.map(MilestoneId),
+                    status: transaction_status(&row.status)?,
+                    total: money(&row.total, &row.currency)?,
+                    count: row.count,
+                })
+            })
+            .collect()
+    }
+
+    async fn events_for_transactions(
+        &mut self,
+        transactions: &[TransactionId],
+    ) -> Result<Vec<TransactionEvent>, AppError> {
+        if transactions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = transactions.iter().map(|id| id.0).collect();
+        let rows: Vec<EventRow> = sqlx::query_as(
+            "select id, transaction_id, event_type::text, actor_user_id, actor_role::text, note, created_at
+             from transaction_events where transaction_id = any($1)
+             order by transaction_id, created_at asc, id asc",
+        )
+        .bind(&ids)
         .fetch_all(&mut *self.tx)
         .await
         .map_err(db_error)?;

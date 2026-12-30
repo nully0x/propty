@@ -1,9 +1,14 @@
 use chrono::{DateTime, NaiveDate, Utc};
-use propty_core::{LedgerScopeType, Money, Role, TransactionDirection, TransactionStatus};
+use propty_core::{
+    LedgerScopeType, Money, ProjectStatus, Role, TransactionDirection, TransactionStatus,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::{Transaction, TransactionEvent};
+use crate::domain::{
+    AuditPack, AuditTransaction, BudgetSummary, MilestoneBudgetBreakdown, ProjectBudget,
+    Transaction, TransactionEvent,
+};
 use crate::ports::inbound::{TransactionDetail, TransactionPage};
 
 #[derive(Clone, Deserialize)]
@@ -30,6 +35,41 @@ pub struct ResubmitRequest {
 pub struct DisputeRequest {
     #[serde(alias = "dispute_reason")]
     pub reason: String,
+}
+
+#[derive(Deserialize)]
+pub struct AuditPackQuery {
+    #[serde(default)]
+    pub include_voided: bool,
+    pub status: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct MilestoneBudgetBreakdownResponse {
+    pub milestone_id: Uuid,
+    pub title: String,
+    pub sequence_order: i32,
+    pub allocated_budget: Option<String>,
+    pub verified_paid: String,
+    pub pending_amount: String,
+    pub disputed_amount: String,
+    pub remaining_budget: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct BudgetSummaryResponse {
+    pub currency: String,
+    pub planned_budget: String,
+    pub verified_paid: String,
+    pub pending_amount: String,
+    pub disputed_amount: String,
+    pub remaining_budget: String,
+    pub percent_funded: f64,
+    pub verified_count: usize,
+    pub pending_count: usize,
+    pub disputed_count: usize,
+    pub voided_count: usize,
+    pub milestones: Vec<MilestoneBudgetBreakdownResponse>,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +200,98 @@ impl From<TransactionPage> for TransactionPageResponse {
         TransactionPageResponse {
             items: page.items.into_iter().map(Into::into).collect(),
             next_cursor: page.next_cursor,
+        }
+    }
+}
+
+fn money_text(money: &Money) -> String {
+    Money::format_minor_units(money.minor_units)
+}
+
+impl From<MilestoneBudgetBreakdown> for MilestoneBudgetBreakdownResponse {
+    fn from(milestone: MilestoneBudgetBreakdown) -> Self {
+        MilestoneBudgetBreakdownResponse {
+            milestone_id: milestone.milestone_id.0,
+            title: milestone.title,
+            sequence_order: milestone.sequence_order,
+            allocated_budget: milestone.allocated_budget.map(|money| money_text(&money)),
+            verified_paid: money_text(&milestone.verified_paid),
+            pending_amount: money_text(&milestone.pending_amount),
+            disputed_amount: money_text(&milestone.disputed_amount),
+            remaining_budget: milestone.remaining_budget.map(|money| money_text(&money)),
+        }
+    }
+}
+
+impl From<BudgetSummary> for BudgetSummaryResponse {
+    fn from(summary: BudgetSummary) -> Self {
+        BudgetSummaryResponse {
+            currency: summary.currency.as_str().to_owned(),
+            planned_budget: money_text(&summary.planned_budget),
+            verified_paid: money_text(&summary.verified_paid),
+            pending_amount: money_text(&summary.pending_amount),
+            disputed_amount: money_text(&summary.disputed_amount),
+            remaining_budget: money_text(&summary.remaining_budget),
+            percent_funded: summary.percent_funded,
+            verified_count: summary.verified_count,
+            pending_count: summary.pending_count,
+            disputed_count: summary.disputed_count,
+            voided_count: summary.voided_count,
+            milestones: Vec::new(),
+        }
+    }
+}
+
+impl From<ProjectBudget> for BudgetSummaryResponse {
+    fn from(budget: ProjectBudget) -> Self {
+        let mut response = BudgetSummaryResponse::from(budget.summary);
+        response.milestones = budget.milestones.into_iter().map(Into::into).collect();
+        response
+    }
+}
+
+#[derive(Serialize)]
+pub struct AuditTransactionResponse {
+    pub transaction: TransactionResponse,
+    pub events: Vec<TransactionEventResponse>,
+    pub created_by_name: String,
+    pub acknowledged_by_name: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AuditPackResponse {
+    pub project_name: String,
+    pub project_location: Option<String>,
+    pub project_status: ProjectStatus,
+    pub generated_at: DateTime<Utc>,
+    pub requested_by: String,
+    pub summary: BudgetSummaryResponse,
+    pub transactions: Vec<AuditTransactionResponse>,
+}
+
+impl From<AuditTransaction> for AuditTransactionResponse {
+    fn from(item: AuditTransaction) -> Self {
+        AuditTransactionResponse {
+            transaction: item.transaction.into(),
+            events: item.events.into_iter().map(Into::into).collect(),
+            created_by_name: item.created_by_name,
+            acknowledged_by_name: item.acknowledged_by_name,
+        }
+    }
+}
+
+impl From<AuditPack> for AuditPackResponse {
+    fn from(pack: AuditPack) -> Self {
+        let mut summary = BudgetSummaryResponse::from(pack.summary);
+        summary.milestones = pack.milestones.into_iter().map(Into::into).collect();
+        AuditPackResponse {
+            project_name: pack.project_name,
+            project_location: pack.project_location,
+            project_status: pack.project_status,
+            generated_at: pack.generated_at,
+            requested_by: pack.requested_by,
+            summary,
+            transactions: pack.transactions.into_iter().map(Into::into).collect(),
         }
     }
 }

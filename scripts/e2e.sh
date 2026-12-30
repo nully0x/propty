@@ -451,6 +451,13 @@ ledger() {
     && echo "ok   POST /api/v1/ledger/projects/$project/transactions -> 201, pending with a proof" \
     || { echo "FAIL ledger log body: $body"; failures=$((failures + 1)); }
 
+  out=$(authed GET "$api/projects/$project/summary" "$client_token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"planned_budget":"1000000.00"'* || "$body" != *'"verified_paid":"0.00"'* || "$body" != *'"pending_amount":"500000.00"'* || "$body" != *'"pending_count":1'* ]]; then
+    echo "FAIL summary while pending ($code): $body"; failures=$((failures + 1))
+  else
+    echo "ok   GET /projects/$project/summary -> pending 500000.00, verified 0.00"
+  fi
+
   out=$(authed POST "$api/transactions/$tx/verify" "$client_token")
   if [ "$(tail -1 <<<"$out")" != "409" ]; then
     echo "FAIL the creator must not verify their own entry: $out"; failures=$((failures + 1))
@@ -478,6 +485,49 @@ ledger() {
     echo "FAIL ledger verify ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
   fi
   echo "ok   POST /transactions/$tx/verify -> 200, verified and acknowledged"
+
+  out=$(authed GET "$api/projects/$project/summary" "$token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"verified_paid":"650000.00"'* || "$body" != *'"pending_amount":"0.00"'* || "$body" != *'"remaining_budget":"350000.00"'* || "$body" != *'"percent_funded":65'* || "$body" != *'"verified_count":1'* ]]; then
+    echo "FAIL summary after verify ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  echo "ok   GET /projects/$project/summary -> verified 650000.00, remaining 350000.00"
+
+  out=$(authed POST "$api/projects/$project/transactions" "$client_token" '{"amount":"100.00","currency":"NGN","direction":"payment_in","payment_reference":"VOID-REF","description":"Mistake","paid_at":"2026-03-03"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); local voided_tx; voided_tx=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$voided_tx" ]; then
+    echo "FAIL ledger voided setup ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  out=$(authed POST "$api/transactions/$voided_tx/void" "$client_token")
+  [[ "$(tail -1 <<<"$out")" == "200" ]] || { echo "FAIL ledger void: $out"; failures=$((failures + 1)); }
+  out=$(authed GET "$api/projects/$project/summary" "$client_token"); body=$(head -n -1 <<<"$out")
+  [[ "$body" == *'"voided_count":1'* && "$body" == *'"verified_paid":"650000.00"'* ]] \
+    && echo "ok   a voided entry is counted and changes no money sum" \
+    || { echo "FAIL voided summary: $body"; failures=$((failures + 1)); }
+
+  out=$(curl -sS -w '\n%{http_code} %{content_type}' -H "authorization: Bearer $client_token" "$api/projects/$project/audit-pack?include_voided=false")
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200 application/json" ] || [[ "$body" != *'"project_name":"Ledger Villa"'* || "$body" != *'"requested_by":"E2E Ledger Client"'* || "$body" != *'"verified_paid":"650000.00"'* || "$body" != *'"created_by_name":"E2E Ledger Client"'* || "$body" != *'"acknowledged_by_name":"E2E Ledger Dev"'* || "$body" != *'"event_type":"verified"'* || "$body" == *'VOID-REF'* ]]; then
+    echo "FAIL audit pack ($code): $body"; failures=$((failures + 1))
+  else
+    echo "ok   GET /projects/$project/audit-pack -> 200 JSON with totals, names, events and no voided row"
+  fi
+  out=$(authed GET "$api/projects/$project/audit-pack?include_voided=true" "$client_token"); body=$(head -n -1 <<<"$out")
+  [[ "$body" == *'VOID-REF'* ]] \
+    && echo "ok   audit-pack include_voided=true adds the voided row" \
+    || { echo "FAIL include_voided audit pack"; failures=$((failures + 1)); }
+  out=$(authed GET "$api/projects/$project/audit-pack?include_voided=true&status=verified" "$client_token"); body=$(head -n -1 <<<"$out")
+  if [[ "$body" == *'BANK-REF-2'* && "$body" != *'VOID-REF'* ]]; then
+    echo "ok   audit-pack status=verified filters the rows"
+  else
+    echo "FAIL audit-pack status filter: $body"; failures=$((failures + 1))
+  fi
+  got=$(curl -sS -o /dev/null -w '%{http_code}' "$api/projects/$project/audit-pack")
+  [[ "$got" == "401" ]] && echo "ok   audit-pack without a session -> 401" || { echo "FAIL audit-pack without session: $got"; failures=$((failures + 1)); }
+  got=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $outsider_token" "$api/projects/$project/audit-pack")
+  [[ "$got" == "404" ]] && echo "ok   audit-pack from outside the workspace -> 404" || { echo "FAIL audit-pack outside workspace: $got"; failures=$((failures + 1)); }
+
+  got=$(curl -sS -o /dev/null -w '%{http_code}' "$api/projects/$project/summary")
+  [[ "$got" == "401" ]] && echo "ok   summary without a session -> 401" || { echo "FAIL summary without session: $got"; failures=$((failures + 1)); }
 
   out=$(authed POST "$api/transactions/$tx/void" "$client_token")
   [[ "$(tail -1 <<<"$out")" == "409" ]] && echo "ok   a verified entry refuses void -> 409" \

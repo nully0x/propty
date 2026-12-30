@@ -93,6 +93,22 @@ pub struct MediaDownload {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectHeader {
+    pub name: String,
+    pub location: Option<String>,
+    pub status: ProjectStatus,
+    pub planned_budget: Money,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectMilestone {
+    pub id: MilestoneId,
+    pub title: String,
+    pub sequence_order: i32,
+    pub allocated_budget: Option<Money>,
+}
+
 /// Narrow project lookups for another module's bridge; no caller check.
 #[async_trait]
 pub trait ProjectDirectory: Send + Sync {
@@ -102,6 +118,11 @@ pub trait ProjectDirectory: Send + Sync {
         project: ProjectId,
         milestone: MilestoneId,
     ) -> Result<bool, AppError>;
+    async fn project_header(&self, project: ProjectId) -> Result<Option<ProjectHeader>, AppError>;
+    async fn project_milestones(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<ProjectMilestone>, AppError>;
 }
 
 /// What the delivery layer may ask of the projects module.

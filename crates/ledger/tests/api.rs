@@ -28,7 +28,13 @@ type Roles = HashMap<(WorkspaceId, UserId), Vec<Role>>;
 type Sessions = HashMap<String, UserId>;
 
 #[derive(Clone, Default)]
-struct TestAccess(Arc<Mutex<Roles>>);
+struct TestAccess(Arc<Mutex<Roles>>, Arc<Mutex<HashMap<UserId, String>>>);
+
+impl TestAccess {
+    fn set_name(&self, user: UserId, name: &str) {
+        self.1.lock().unwrap().insert(user, name.to_owned());
+    }
+}
 
 #[async_trait]
 impl WorkspaceAccessPort for TestAccess {
@@ -40,6 +46,10 @@ impl WorkspaceAccessPort for TestAccess {
             .get(&(workspace, user))
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn name_of(&self, user: UserId) -> Result<Option<String>, AppError> {
+        Ok(self.1.lock().unwrap().get(&user).cloned())
     }
 }
 
@@ -57,6 +67,9 @@ impl SessionResolver for TestSessions {
 struct TestProjects {
     projects: Arc<Mutex<HashMap<ProjectId, WorkspaceId>>>,
     milestones: Arc<Mutex<HashMap<MilestoneId, ProjectId>>>,
+    headers: Arc<Mutex<HashMap<ProjectId, propty_ledger::ports::outbound::ProjectHeader>>>,
+    milestone_details:
+        Arc<Mutex<HashMap<MilestoneId, propty_ledger::ports::outbound::ProjectMilestone>>>,
 }
 
 #[async_trait]
@@ -71,6 +84,28 @@ impl ProjectLookupPort for TestProjects {
         milestone: MilestoneId,
     ) -> Result<bool, AppError> {
         Ok(self.milestones.lock().unwrap().get(&milestone) == Some(&project))
+    }
+
+    async fn project_header(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<propty_ledger::ports::outbound::ProjectHeader>, AppError> {
+        Ok(self.headers.lock().unwrap().get(&project).cloned())
+    }
+
+    async fn project_milestones(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<propty_ledger::ports::outbound::ProjectMilestone>, AppError> {
+        let members = self.milestones.lock().unwrap();
+        let details = self.milestone_details.lock().unwrap();
+        let mut found: Vec<propty_ledger::ports::outbound::ProjectMilestone> = details
+            .iter()
+            .filter(|(id, _)| members.get(id) == Some(&project))
+            .map(|(_, milestone)| milestone.clone())
+            .collect();
+        found.sort_by_key(|milestone| milestone.sequence_order);
+        Ok(found)
     }
 }
 
@@ -105,6 +140,27 @@ fn app() -> App {
         .lock()
         .unwrap()
         .insert(milestone, project);
+    projects.headers.lock().unwrap().insert(
+        project,
+        propty_ledger::ports::outbound::ProjectHeader {
+            name: "Lekki Villa".into(),
+            location: Some("Plot 7, Lekki".into()),
+            status: propty_core::ProjectStatus::InProgress,
+            planned_budget: propty_core::Money::new(100_000_000, "NGN".parse().expect("currency")),
+        },
+    );
+    projects.milestone_details.lock().unwrap().insert(
+        milestone,
+        propty_ledger::ports::outbound::ProjectMilestone {
+            id: milestone,
+            title: "Foundation".into(),
+            sequence_order: 1,
+            allocated_budget: Some(propty_core::Money::new(
+                50_000_000,
+                "NGN".parse().expect("currency"),
+            )),
+        },
+    );
     let service = LedgerService::new(
         Arc::new(store.clone()),
         Arc::new(access.clone()),
@@ -150,6 +206,11 @@ fn stranger(app: &App) -> String {
 
 fn user_of(app: &App, token: &str) -> String {
     app.sessions.0.lock().unwrap()[token].0.to_string()
+}
+
+fn set_name(app: &App, token: &str, name: &str) {
+    let user = app.sessions.0.lock().unwrap()[token];
+    app.access.set_name(user, name);
 }
 
 async fn send(
@@ -320,7 +381,7 @@ async fn every_route_rejects_a_missing_or_dead_session() {
     assert_eq!(status, StatusCode::CREATED, "{tx}");
     let id = tx["id"].as_str().expect("id");
     let uuid = Uuid::new_v4().to_string();
-    let routes: [(&str, String, Option<Value>); 8] = [
+    let routes: [(&str, String, Option<Value>); 10] = [
         (
             "POST",
             format!("/projects/{}/transactions", app.project.0),
@@ -345,6 +406,12 @@ async fn every_route_rejects_a_missing_or_dead_session() {
         ),
         ("POST", format!("/transactions/{uuid}/void"), None),
         ("GET", format!("/transactions/{uuid}/proof"), None),
+        ("GET", format!("/projects/{}/summary", app.project.0), None),
+        (
+            "GET",
+            format!("/projects/{}/audit-pack?include_voided=true", app.project.0),
+            None,
+        ),
     ];
     for (method, path, body) in &routes {
         for (label, token) in [
@@ -395,6 +462,22 @@ async fn the_role_table_holds_over_http_for_every_route() {
         ),
     ] {
         let checks = [
+            send(
+                &app,
+                "GET",
+                &format!("/projects/{}/summary", app.project.0),
+                None,
+                Some(token),
+            )
+            .await,
+            send(
+                &app,
+                "GET",
+                &format!("/projects/{}/audit-pack", app.project.0),
+                None,
+                Some(token),
+            )
+            .await,
             send(
                 &app,
                 "POST",
@@ -491,6 +574,24 @@ async fn the_role_table_holds_over_http_for_every_route() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{role:?}: {detail}");
+        let (status, _, summary) = send(
+            &app,
+            "GET",
+            &format!("/projects/{}/summary", app.project.0),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{role:?}: {summary}");
+        let (status, _, pack) = send(
+            &app,
+            "GET",
+            &format!("/projects/{}/audit-pack", app.project.0),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{role:?}: {pack}");
         let (status, _, _) = send_raw(
             &app,
             "GET",
@@ -1400,4 +1501,244 @@ async fn the_list_pages_filters_and_stays_in_its_scope() {
     assert_eq!(status, StatusCode::OK, "{second}");
     assert_eq!(ids(&second), vec![b, a]);
     assert!(second["next_cursor"].is_null());
+}
+
+#[tokio::test]
+async fn the_summary_and_audit_pack_show_live_totals_names_and_receipts() {
+    let app = app();
+    let client = member(&app, Role::Client, app.workspace);
+    let developer = member(&app, Role::Developer, app.workspace);
+    set_name(&app, &client, "Ada Client");
+    set_name(&app, &developer, "Grace Developer");
+
+    let (_, _, created) = log(&app, &client, false).await;
+    let id = created["id"].as_str().expect("id").to_owned();
+    let project = format!("/projects/{}", app.project.0);
+
+    let (status, _, summary) = send(
+        &app,
+        "GET",
+        &format!("{project}/summary"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["currency"], "NGN");
+    assert_eq!(summary["planned_budget"], "1000000.00");
+    assert_eq!(summary["verified_paid"], "0.00");
+    assert_eq!(summary["pending_amount"], "500000.00");
+    assert_eq!(summary["disputed_amount"], "0.00");
+    assert_eq!(summary["remaining_budget"], "1000000.00");
+    assert_eq!(summary["percent_funded"], 0.0);
+    assert_eq!(summary["pending_count"], 1);
+    assert_eq!(summary["verified_count"], 0);
+    let milestone = &summary["milestones"][0];
+    assert_eq!(milestone["title"], "Foundation");
+    assert_eq!(milestone["allocated_budget"], "500000.00");
+    assert_eq!(milestone["verified_paid"], "0.00");
+    assert_eq!(milestone["pending_amount"], "500000.00");
+    assert_eq!(milestone["remaining_budget"], "500000.00");
+
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        &format!("/transactions/{id}/verify"),
+        None,
+        Some(&developer),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, summary) = send(
+        &app,
+        "GET",
+        &format!("{project}/summary"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["verified_paid"], "500000.00");
+    assert_eq!(summary["pending_amount"], "0.00");
+    assert_eq!(summary["remaining_budget"], "500000.00");
+    assert_eq!(summary["percent_funded"], 50.0);
+    assert_eq!(summary["verified_count"], 1);
+    assert_eq!(summary["milestones"][0]["verified_paid"], "500000.00");
+    assert_eq!(summary["milestones"][0]["pending_amount"], "0.00");
+    assert_eq!(summary["milestones"][0]["remaining_budget"], "0.00");
+
+    let mut void_payment = payment(app.project, None);
+    void_payment["amount"] = json!("100.00");
+    void_payment["payment_reference"] = json!("VOID-REF");
+    let (status, _, voided) = send(
+        &app,
+        "POST",
+        &format!("{project}/transactions"),
+        Some(void_payment),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{voided}");
+    let voided_id = voided["id"].as_str().expect("id");
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        &format!("/transactions/{voided_id}/void"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, summary) = send(
+        &app,
+        "GET",
+        &format!("{project}/summary"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(summary["voided_count"], 1);
+    assert_eq!(summary["verified_paid"], "500000.00");
+    assert_eq!(summary["remaining_budget"], "500000.00");
+
+    let (status, headers, pack) = send(
+        &app,
+        "GET",
+        &format!("{project}/audit-pack?include_voided=false"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pack}");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert!(headers.get(header::CONTENT_DISPOSITION).is_none());
+    assert_eq!(pack["project_name"], "Lekki Villa");
+    assert_eq!(pack["project_location"], "Plot 7, Lekki");
+    assert_eq!(pack["project_status"], "in_progress");
+    assert!(pack["generated_at"].is_string());
+    assert_eq!(pack["requested_by"], "Ada Client");
+    assert_eq!(pack["summary"]["verified_paid"], "500000.00");
+    assert_eq!(pack["summary"]["remaining_budget"], "500000.00");
+    assert_eq!(pack["summary"]["milestones"][0]["title"], "Foundation");
+    assert_eq!(pack["summary"]["milestones"][0]["remaining_budget"], "0.00");
+    let transactions = pack["transactions"].as_array().expect("transactions");
+    assert_eq!(transactions.len(), 1, "voided is excluded by default");
+    let entry = &transactions[0];
+    assert_eq!(entry["transaction"]["id"], id);
+    assert_eq!(entry["transaction"]["payment_reference"], "BANK-REF-1");
+    assert_eq!(entry["transaction"]["amount"], "500000.00");
+    assert_eq!(entry["transaction"]["status"], "verified");
+    assert_eq!(entry["created_by_name"], "Ada Client");
+    assert_eq!(entry["acknowledged_by_name"], "Grace Developer");
+    let events = entry["events"].as_array().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event_type"], "created");
+    assert_eq!(events[1]["event_type"], "verified");
+
+    let (status, _, pack) = send(
+        &app,
+        "GET",
+        &format!("{project}/audit-pack?include_voided=true"),
+        None,
+        Some(&developer),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pack}");
+    let references: Vec<&str> = pack["transactions"]
+        .as_array()
+        .expect("transactions")
+        .iter()
+        .map(|entry| {
+            entry["transaction"]["payment_reference"]
+                .as_str()
+                .expect("ref")
+        })
+        .collect();
+    assert!(references.contains(&"BANK-REF-1"));
+    assert!(references.contains(&"VOID-REF"));
+    assert_eq!(references.len(), 2);
+
+    let (status, _, pack) = send(
+        &app,
+        "GET",
+        &format!("{project}/audit-pack?include_voided=true&status=verified"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pack}");
+    let transactions = pack["transactions"].as_array().expect("transactions");
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(
+        transactions[0]["transaction"]["payment_reference"],
+        "BANK-REF-1"
+    );
+
+    let (status, _, pack) = send(
+        &app,
+        "GET",
+        &format!("{project}/audit-pack"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pack}");
+    assert_eq!(
+        pack["transactions"].as_array().expect("transactions").len(),
+        1
+    );
+
+    let (status, _, response) = send(
+        &app,
+        "GET",
+        &format!("{project}/audit-pack?status=bogus"),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "status must be one of pending, verified, disputed, voided",
+        "invalid audit pack status",
+    );
+    let (status, _, response) = send(
+        &app,
+        "GET",
+        &format!("/projects/{}/audit-pack", Uuid::new_v4()),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "project not found",
+        "unknown project audit pack",
+    );
+    let (status, _, response) = send(
+        &app,
+        "GET",
+        &format!("/projects/{}/summary", Uuid::new_v4()),
+        None,
+        Some(&client),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "project not found",
+        "unknown project summary",
+    );
 }

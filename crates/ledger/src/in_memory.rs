@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use propty_core::{AppError, TransactionId, TransactionStatus};
+use propty_core::{
+    AppError, LedgerScopeType, MilestoneId, Money, ScopeId, TransactionId, TransactionStatus,
+    WorkspaceId,
+};
 
 use crate::domain::*;
 use crate::ports::*;
@@ -136,6 +139,69 @@ impl TransactionRepository for Tx {
             .cloned()
             .collect();
         events.sort_by_key(|event| (event.created_at, event.id.0));
+        Ok(events)
+    }
+
+    async fn aggregate_scope(
+        &mut self,
+        workspace_id: WorkspaceId,
+        scope_type: LedgerScopeType,
+        scope_id: ScopeId,
+    ) -> Result<Vec<LedgerBucket>, AppError> {
+        let mut buckets: HashMap<
+            (
+                Option<MilestoneId>,
+                TransactionStatus,
+                propty_core::Currency,
+            ),
+            (i64, i64),
+        > = HashMap::new();
+        for transaction in self
+            .data
+            .transactions
+            .iter()
+            .filter(|transaction| transaction.workspace_id == workspace_id)
+            .filter(|transaction| transaction.scope_type == scope_type)
+            .filter(|transaction| transaction.scope_id == scope_id)
+        {
+            let entry = buckets
+                .entry((
+                    transaction.milestone_id,
+                    transaction.status,
+                    transaction.amount.currency.clone(),
+                ))
+                .or_insert((0, 0));
+            entry.0 = entry
+                .0
+                .checked_add(transaction.amount.minor_units)
+                .ok_or_else(|| AppError::Internal(anyhow::anyhow!("ledger total overflow")))?;
+            entry.1 += 1;
+        }
+        Ok(buckets
+            .into_iter()
+            .map(
+                |((milestone_id, status, currency), (total, count))| LedgerBucket {
+                    milestone_id,
+                    status,
+                    total: Money::new(total, currency),
+                    count,
+                },
+            )
+            .collect())
+    }
+
+    async fn events_for_transactions(
+        &mut self,
+        transactions: &[TransactionId],
+    ) -> Result<Vec<TransactionEvent>, AppError> {
+        let mut events: Vec<TransactionEvent> = self
+            .data
+            .events
+            .iter()
+            .filter(|event| transactions.contains(&event.transaction_id))
+            .cloned()
+            .collect();
+        events.sort_by_key(|event| (event.transaction_id.0, event.created_at, event.id.0));
         Ok(events)
     }
 }

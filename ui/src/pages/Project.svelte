@@ -3,6 +3,7 @@
   import {
     api,
     failure,
+    type BudgetSummary,
     maxFilesPerUpdate,
     type MediaAttachment,
     type Milestone,
@@ -100,6 +101,10 @@
   let resubmitPaidAt = $state('');
   let resubmitProof = $state<FileList | undefined>(undefined);
 
+  let summary = $state<BudgetSummary | null>(null);
+  let includeVoided = $state(false);
+  let exporting = $state(false);
+
   const canWrite = $derived(project !== null && roleIn(project.workspaceId) === 'developer');
   const currentRoles = $derived(project ? rolesIn(project.workspaceId) : []);
   const currentUserId = $derived(session.user?.id ?? null);
@@ -124,6 +129,9 @@
       milestones = list;
       items = page.items;
       nextCursor = page.nextCursor;
+      if (rolesIn(detail.workspaceId).some((role) => role === 'developer' || role === 'client')) {
+        await refreshBudget();
+      }
     } catch (caught) {
       error = failure(caught, 'The project was not loaded.');
     } finally {
@@ -135,9 +143,63 @@
     return { milestoneId: filterMilestoneId || undefined };
   }
 
+  function isNegative(amount: string): boolean {
+    return amount.trim().startsWith('-');
+  }
+
+  function clampPercent(value: number): number {
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, value));
+  }
+
+  function percentOf(value: string, total: string): number {
+    const base = Number(total);
+    return base > 0 ? (Number(value) / base) * 100 : 0;
+  }
+
+  function verifiedPercent(data: BudgetSummary): number {
+    return clampPercent(data.percentFunded);
+  }
+
+  function pendingPercent(data: BudgetSummary): number {
+    const room = Math.max(0, 100 - verifiedPercent(data));
+    return Math.min(room, clampPercent(percentOf(data.pendingAmount, data.plannedBudget)));
+  }
+
+  async function refreshBudget() {
+    try {
+      summary = await api.ledger.budgetSummary(projectId);
+    } catch (caught) {
+      error = failure(caught, 'The budget summary was not loaded.');
+    }
+  }
+
+  async function downloadAudit(format: 'csv' | 'pdf') {
+    exporting = true;
+    error = null;
+    notice = null;
+    try {
+      const file = await api.ledger.exportAuditPack(projectId, { format, includeVoided });
+      const url = URL.createObjectURL(file.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = file.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      notice = format === 'csv' ? 'CSV audit pack exported.' : 'PDF audit pack exported.';
+    } catch (caught) {
+      error = failure(caught, 'The audit pack was not exported.');
+    } finally {
+      exporting = false;
+    }
+  }
+
   async function reloadDetail() {
     project = await api.projects.getProject(projectId);
     milestones = await api.projects.listMilestones(projectId);
+    if (canLedger) await refreshBudget();
   }
 
   function startEditing() {
@@ -504,6 +566,7 @@
       logDirection = 'payment_in';
       logPaidAt = today();
       await loadLedger(ledgerFilter);
+      await refreshBudget();
       notice = 'Payment logged.';
     } catch (caught) {
       error = failure(caught, 'The payment was not logged.');
@@ -519,6 +582,7 @@
     try {
       await api.ledger.verifyTransaction(id);
       await loadLedger(ledgerFilter);
+      await refreshBudget();
       await refreshDetailIfOpen(id);
       notice = 'Payment verified.';
     } catch (caught) {
@@ -535,6 +599,7 @@
     try {
       await api.ledger.voidTransaction(id);
       await loadLedger(ledgerFilter);
+      await refreshBudget();
       await refreshDetailIfOpen(id);
       notice = 'Payment voided.';
     } catch (caught) {
@@ -556,6 +621,7 @@
       disputeOpen = false;
       disputeReason = '';
       await loadLedger(ledgerFilter);
+      await refreshBudget();
       await refreshDetailIfOpen(id);
       notice = 'Payment disputed.';
     } catch (caught) {
@@ -585,6 +651,7 @@
       );
       resubmitOpen = false;
       await loadLedger(ledgerFilter);
+      await refreshBudget();
       await refreshDetailIfOpen(id);
       notice = 'Payment resubmitted.';
     } catch (caught) {
@@ -611,6 +678,39 @@
 
   <Notice message={error} />
   <Notice message={notice} tone="info" />
+
+  {#if summary && canLedger}
+    <section class="card budget-summary" aria-label="Budget summary">
+      <div class="kpi-grid">
+        <div class="kpi">
+          <span class="kpi-label">Planned budget</span>
+          <strong class="kpi-value">{formatMoney(summary.plannedBudget, summary.currency)}</strong>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Verified paid</span>
+          <strong class="kpi-value kpi-verified">{formatMoney(summary.verifiedPaid, summary.currency)}</strong>
+          <span class="kpi-note">{summary.percentFunded.toFixed(0)}% funded</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Pending sign-off</span>
+          <strong class="kpi-value kpi-pending">{formatMoney(summary.pendingAmount, summary.currency)}</strong>
+          <span class="kpi-note">Disputed: {formatMoney(summary.disputedAmount, summary.currency)}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Remaining</span>
+          <strong class={`kpi-value${isNegative(summary.remainingBudget) ? ' kpi-negative' : ''}`}>{formatMoney(summary.remainingBudget, summary.currency)}</strong>
+          <span class="kpi-note">{isNegative(summary.remainingBudget) ? 'Over budget' : 'Available'}</span>
+        </div>
+      </div>
+      <div class="budget-bar" role="progressbar" aria-label="Verified and pending funding progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(clampPercent(summary.percentFunded))}>
+        <span class="budget-bar-verified" style:width={`${verifiedPercent(summary)}%`}></span>
+        <span class="budget-bar-pending" style:width={`${pendingPercent(summary)}%`}></span>
+      </div>
+      <p class="muted budget-counts">
+        {summary.verifiedCount} verified · {summary.pendingCount} pending · {summary.disputedCount} disputed ({formatMoney(summary.disputedAmount, summary.currency)}) · {summary.voidedCount} voided
+      </p>
+    </section>
+  {/if}
 
   <div class="tabs" role="tablist" aria-label="Project sections">
     <button class="tab" type="button" role="tab" aria-selected={tab === 'overview'} onclick={() => openTab('overview')}>Overview</button>
@@ -829,6 +929,51 @@
           </Button>
         {/if}
       </div>
+
+      {#if summary}
+        <div class="budget-panel">
+          <div class="row">
+            <h3>Milestone budgets</h3>
+            <div class="row export-controls">
+              <label class="export-toggle">
+                <input type="checkbox" bind:checked={includeVoided} />
+                Include voided
+              </label>
+              <Button size="small" disabled={exporting} onclick={() => downloadAudit('csv')}>Export CSV</Button>
+              <Button size="small" disabled={exporting} onclick={() => downloadAudit('pdf')}>Download PDF</Button>
+            </div>
+          </div>
+          {#if summary.milestones.length === 0}
+            <p class="muted">No milestones to break down yet.</p>
+          {:else}
+            <div class="table-wrap">
+              <table class="table budget-table">
+                <thead>
+                  <tr>
+                    <th>Milestone</th>
+                    <th class="num">Allocated</th>
+                    <th class="num">Verified</th>
+                    <th class="num">Pending</th>
+                    <th class="num">Remaining</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each summary.milestones as milestone (milestone.milestoneId)}
+                    <tr>
+                      <td><strong>{milestone.sequenceOrder}. {milestone.title}</strong></td>
+                      <td class="num">{milestone.allocatedBudget === null ? '—' : formatMoney(milestone.allocatedBudget, summary.currency)}</td>
+                      <td class="num">{formatMoney(milestone.verifiedPaid, summary.currency)}</td>
+                      <td class="num">{formatMoney(milestone.pendingAmount, summary.currency)}</td>
+                      <td class={`num${milestone.remainingBudget !== null && isNegative(milestone.remainingBudget) ? ' kpi-negative' : ''}`}>{milestone.remainingBudget === null ? '—' : formatMoney(milestone.remainingBudget, summary.currency)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+        </div>
+        <div class="divider"></div>
+      {/if}
 
       {#if logOpen && canLedger}
         <form class="post" onsubmit={submitLog}>

@@ -857,6 +857,92 @@ is ASCII while the feed keeps accents.
 | 403 | `forbidden` | the caller is a property manager or tenant |
 | 404 | `not_found` | the entry or proof is missing, or the caller is not a member |
 
+### Budget summary
+
+```bash
+curl -H 'authorization: Bearer $CLIENT' \
+  localhost:4000/api/v1/ledger/projects/$PROJECT/summary
+```
+
+200 with the live rollup of the project's ledger. Only `verified` entries
+reduce `remaining_budget` and count toward `verified_paid`; `pending` and
+`disputed` appear separately; `voided` is excluded from all sums but counted.
+A mismatch between a transaction's currency and the project currency answers
+409 `conflict`.
+
+```json
+{
+  "currency": "NGN",
+  "planned_budget": "1000000.00",
+  "verified_paid": "650000.00",
+  "pending_amount": "0.00",
+  "disputed_amount": "0.00",
+  "remaining_budget": "350000.00",
+  "percent_funded": 65.0,
+  "verified_count": 1,
+  "pending_count": 0,
+  "disputed_count": 0,
+  "voided_count": 0,
+  "milestones": [
+    {
+      "milestone_id": "uuid",
+      "title": "Foundation",
+      "sequence_order": 1,
+      "allocated_budget": "500000.00",
+      "verified_paid": "650000.00",
+      "pending_amount": "0.00",
+      "disputed_amount": "0.00",
+      "remaining_budget": "-150000.00"
+    }
+  ]
+}
+```
+
+`allocated_budget` and `remaining_budget` are `null` when the milestone has
+no allocated budget. `percent_funded` is 0 when the planned budget is zero.
+`remaining_budget` can be negative on overrun. All amounts are decimal
+strings with two fraction digits.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | the summary |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the project is missing or the caller is not a member |
+| 409 | `conflict` | a transaction or milestone currency does not match the project currency |
+
+### Export the audit pack
+
+```bash
+curl -i -H 'authorization: Bearer $CLIENT' \
+  'localhost:4000/api/v1/ledger/projects/$PROJECT/export?format=csv&include_voided=false' \
+  -o audit.csv
+```
+
+`format` is `csv` or `pdf`. `include_voided` defaults to `false`; set it to
+`true` to include voided entries. `status` optionally filters by one of
+`pending`, `verified`, `disputed`, `voided`.
+
+The response is an attachment named
+`propty-audit-<project-slug>-<YYYY-MM-DD>.<ext>` with content type
+`text/csv` or `application/pdf` and `Cache-Control: private, no-store`.
+
+The CSV has the header row and one row per transaction: Date, Reference,
+Direction, Milestone, Description, Amount, Currency, Status, Created By,
+Verified By, Verified At, Dispute Reason. Fields containing commas, quotes,
+or newlines are RFC-4180 quoted. The PDF is a multi-page report with the
+executive summary, the per-milestone table, the chronological transaction
+table with maker/checker names and status badges, and the footer disclaimer
+`Off-platform payments recorded and acknowledged via dual-party sign-off on
+Propty.`
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | | the file bytes |
+| 400 | `bad_request` | `format` is missing or not `csv`/`pdf`, `include_voided` or `status` is invalid |
+| 403 | `forbidden` | the caller is a property manager or tenant |
+| 404 | `not_found` | the project is missing or the caller is not a member |
+| 409 | `conflict` | the rollup has a currency mismatch |
+
 ## Walkthrough
 
 ```bash

@@ -451,6 +451,13 @@ ledger() {
     && echo "ok   POST /api/v1/ledger/projects/$project/transactions -> 201, pending with a proof" \
     || { echo "FAIL ledger log body: $body"; failures=$((failures + 1)); }
 
+  out=$(authed GET "$api/projects/$project/summary" "$client_token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"planned_budget":"1000000.00"'* || "$body" != *'"verified_paid":"0.00"'* || "$body" != *'"pending_amount":"500000.00"'* || "$body" != *'"pending_count":1'* ]]; then
+    echo "FAIL summary while pending ($code): $body"; failures=$((failures + 1))
+  else
+    echo "ok   GET /projects/$project/summary -> pending 500000.00, verified 0.00"
+  fi
+
   out=$(authed POST "$api/transactions/$tx/verify" "$client_token")
   if [ "$(tail -1 <<<"$out")" != "409" ]; then
     echo "FAIL the creator must not verify their own entry: $out"; failures=$((failures + 1))
@@ -478,6 +485,47 @@ ledger() {
     echo "FAIL ledger verify ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
   fi
   echo "ok   POST /transactions/$tx/verify -> 200, verified and acknowledged"
+
+  out=$(authed GET "$api/projects/$project/summary" "$token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"verified_paid":"650000.00"'* || "$body" != *'"pending_amount":"0.00"'* || "$body" != *'"remaining_budget":"350000.00"'* || "$body" != *'"percent_funded":65'* || "$body" != *'"verified_count":1'* ]]; then
+    echo "FAIL summary after verify ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  echo "ok   GET /projects/$project/summary -> verified 650000.00, remaining 350000.00"
+
+  out=$(authed POST "$api/projects/$project/transactions" "$client_token" '{"amount":"100.00","currency":"NGN","direction":"payment_in","payment_reference":"VOID-REF","description":"Mistake","paid_at":"2026-03-03"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); local voided_tx; voided_tx=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$voided_tx" ]; then
+    echo "FAIL ledger voided setup ($code): $body"; failures=$((failures + 1)); rm -f "$photo"; return
+  fi
+  out=$(authed POST "$api/transactions/$voided_tx/void" "$client_token")
+  [[ "$(tail -1 <<<"$out")" == "200" ]] || { echo "FAIL ledger void: $out"; failures=$((failures + 1)); }
+  out=$(authed GET "$api/projects/$project/summary" "$client_token"); body=$(head -n -1 <<<"$out")
+  [[ "$body" == *'"voided_count":1'* && "$body" == *'"verified_paid":"650000.00"'* ]] \
+    && echo "ok   a voided entry is counted and changes no money sum" \
+    || { echo "FAIL voided summary: $body"; failures=$((failures + 1)); }
+
+  local hdr csv pdf
+  hdr=$(mktemp); csv=$(mktemp); pdf=$(mktemp)
+  out=$(curl -sS -D "$hdr" -o "$csv" -w '%{http_code} %{content_type}' -H "authorization: Bearer $client_token" "$api/projects/$project/export?format=csv")
+  if [ "$out" != "200 text/csv" ] || ! grep -q 'attachment; filename="propty-audit-ledger-villa-.*\.csv"' "$hdr" || ! grep -q '^Date,Reference,Direction,Milestone,Description,Amount,Currency,Status,Created By,Verified By,Verified At,Dispute Reason' "$csv" || ! grep -q 'BANK-REF-2' "$csv" || ! grep -q 'E2E Ledger Client' "$csv" || ! grep -q 'E2E Ledger Dev' "$csv" || grep -q 'VOID-REF' "$csv"; then
+    echo "FAIL ledger CSV export: $out"; failures=$((failures + 1))
+  else
+    echo "ok   GET /projects/$project/export?format=csv -> 200 text/csv with names and no voided row"
+  fi
+  curl -sS -o "$csv" -H "authorization: Bearer $client_token" "$api/projects/$project/export?format=csv&include_voided=true"
+  grep -q 'VOID-REF' "$csv" && echo "ok   include_voided=true adds the voided row" || { echo "FAIL include_voided CSV"; failures=$((failures + 1)); }
+  out=$(curl -sS -D "$hdr" -o "$pdf" -w '%{http_code} %{content_type}' -H "authorization: Bearer $token" "$api/projects/$project/export?format=pdf&include_voided=true")
+  if [ "$out" != "200 application/pdf" ] || ! grep -q 'attachment; filename="propty-audit-ledger-villa-.*\.pdf"' "$hdr" || ! head -c 8 "$pdf" | grep -q '%PDF-1.4' || ! grep -aq 'Propty Verified Ledger Report' "$pdf" || ! grep -aq '650000.00' "$pdf" || ! grep -aq 'E2E Ledger Client' "$pdf" || ! grep -aq 'E2E Ledger Dev' "$pdf" || ! grep -aq 'dual-party sign-off on Propty' "$pdf"; then
+    echo "FAIL ledger PDF export: $out"; failures=$((failures + 1))
+  else
+    echo "ok   GET /projects/$project/export?format=pdf -> 200 application/pdf with totals and names"
+  fi
+  rm -f "$hdr" "$csv" "$pdf"
+
+  got=$(curl -sS -o /dev/null -w '%{http_code}' "$api/projects/$project/summary")
+  [[ "$got" == "401" ]] && echo "ok   summary without a session -> 401" || { echo "FAIL summary without session: $got"; failures=$((failures + 1)); }
+  got=$(curl -sS -o /dev/null -w '%{http_code}' -H "authorization: Bearer $outsider_token" "$api/projects/$project/export?format=csv")
+  [[ "$got" == "404" ]] && echo "ok   export from outside the workspace -> 404" || { echo "FAIL export outside workspace: $got"; failures=$((failures + 1)); }
 
   out=$(authed POST "$api/transactions/$tx/void" "$client_token")
   [[ "$(tail -1 <<<"$out")" == "409" ]] && echo "ok   a verified entry refuses void -> 409" \

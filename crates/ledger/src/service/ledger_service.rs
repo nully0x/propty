@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,6 +18,7 @@ pub struct LedgerService {
     projects: Arc<dyn ProjectLookupPort>,
     storage: Arc<dyn StoragePort>,
     notifications: Arc<dyn NotificationPort>,
+    exporter: Arc<dyn AuditExportPort>,
 }
 
 impl LedgerService {
@@ -26,6 +28,7 @@ impl LedgerService {
         projects: Arc<dyn ProjectLookupPort>,
         storage: Arc<dyn StoragePort>,
         notifications: Arc<dyn NotificationPort>,
+        exporter: Arc<dyn AuditExportPort>,
     ) -> Self {
         LedgerService {
             transactor,
@@ -33,6 +36,7 @@ impl LedgerService {
             projects,
             storage,
             notifications,
+            exporter,
         }
     }
 
@@ -121,6 +125,64 @@ impl LedgerService {
                 );
             }
         }
+    }
+
+    fn budget_from(
+        header: &ProjectHeader,
+        milestones: &[ProjectMilestone],
+        buckets: Vec<LedgerBucket>,
+    ) -> Result<ProjectBudget, AppError> {
+        let planned: Vec<PlannedMilestone> = milestones
+            .iter()
+            .map(|milestone| PlannedMilestone {
+                id: milestone.id,
+                title: milestone.title.clone(),
+                sequence_order: milestone.sequence_order,
+                allocated_budget: milestone.allocated_budget.clone(),
+            })
+            .collect();
+        let totals: Vec<LedgerTotal> = buckets
+            .into_iter()
+            .map(|bucket| LedgerTotal {
+                milestone_id: bucket.milestone_id,
+                status: bucket.status,
+                total: bucket.total,
+                count: bucket.count,
+            })
+            .collect();
+        summarize(
+            &header.planned_budget.currency,
+            header.planned_budget.clone(),
+            &planned,
+            &totals,
+        )
+    }
+
+    async fn load_budget(
+        &self,
+        caller: UserId,
+        project: ProjectId,
+    ) -> Result<(ProjectHeader, ProjectBudget), AppError> {
+        let workspace = Self::scope_workspace(
+            self.projects.as_ref(),
+            LedgerScopeType::Project,
+            ScopeId(project.0),
+        )
+        .await?;
+        Self::access_roles(self.access.as_ref(), workspace, caller).await?;
+        let header = self
+            .projects
+            .project_header(project)
+            .await?
+            .ok_or_else(|| AppError::NotFound("project".into()))?;
+        let milestones = self.projects.project_milestones(project).await?;
+        let mut tx = self.transactor.begin().await?;
+        let buckets = tx
+            .aggregate_scope(workspace, LedgerScopeType::Project, ScopeId(project.0))
+            .await?;
+        tx.commit().await?;
+        let budget = Self::budget_from(&header, &milestones, buckets)?;
+        Ok((header, budget))
     }
 }
 
@@ -427,6 +489,141 @@ impl LedgerUseCases for LedgerService {
         tx.commit().await?;
         Ok(ProofDownload { proof, bytes })
     }
+
+    async fn get_project_budget_summary(
+        &self,
+        caller: UserId,
+        project: ProjectId,
+    ) -> Result<ProjectBudget, AppError> {
+        let (_, budget) = self.load_budget(caller, project).await?;
+        Ok(budget)
+    }
+
+    async fn export_project_audit_pack(
+        &self,
+        caller: UserId,
+        request: ExportAuditPack,
+    ) -> Result<ExportedAudit, AppError> {
+        let project = request.project;
+        let workspace = Self::scope_workspace(
+            self.projects.as_ref(),
+            LedgerScopeType::Project,
+            ScopeId(project.0),
+        )
+        .await?;
+        Self::access_roles(self.access.as_ref(), workspace, caller).await?;
+        let header = self
+            .projects
+            .project_header(project)
+            .await?
+            .ok_or_else(|| AppError::NotFound("project".into()))?;
+        let milestones = self.projects.project_milestones(project).await?;
+        let mut tx = self.transactor.begin().await?;
+        let buckets = tx
+            .aggregate_scope(workspace, LedgerScopeType::Project, ScopeId(project.0))
+            .await?;
+        let budget = Self::budget_from(&header, &milestones, buckets)?;
+
+        let mut all = Vec::new();
+        let mut before = None;
+        loop {
+            let page = tx
+                .list_transactions(&TransactionQuery {
+                    workspace_id: workspace,
+                    scope_type: LedgerScopeType::Project,
+                    scope_id: ScopeId(project.0),
+                    status: request.status,
+                    milestone_id: None,
+                    direction: None,
+                    before,
+                    limit: 100,
+                })
+                .await?;
+            let count = page.len();
+            let last = page
+                .last()
+                .map(|transaction| (transaction.created_at, transaction.id));
+            all.extend(page);
+            if count < 100 {
+                break;
+            }
+            before = last;
+        }
+        if !request.include_voided {
+            all.retain(|transaction| transaction.status != TransactionStatus::Voided);
+        }
+        let ids: Vec<TransactionId> = all.iter().map(|transaction| transaction.id).collect();
+        let events = tx.events_for_transactions(&ids).await?;
+        tx.commit().await?;
+
+        let mut users = vec![caller];
+        for transaction in &all {
+            users.push(transaction.created_by_user_id);
+            if let Some(user) = transaction.acknowledged_by_user_id {
+                users.push(user);
+            }
+        }
+        users.sort_by_key(|user| user.0);
+        users.dedup();
+        let mut names = HashMap::new();
+        for user in users {
+            let name = self
+                .access
+                .name_of(user)
+                .await?
+                .unwrap_or_else(|| user.0.to_string());
+            names.insert(user, name);
+        }
+        let requested_by = names
+            .get(&caller)
+            .cloned()
+            .unwrap_or_else(|| caller.0.to_string());
+
+        let mut transactions: Vec<AuditTransaction> = all
+            .into_iter()
+            .map(|transaction| {
+                let transaction_events = events
+                    .iter()
+                    .filter(|event| event.transaction_id == transaction.id)
+                    .cloned()
+                    .collect();
+                let created_by_name = names
+                    .get(&transaction.created_by_user_id)
+                    .cloned()
+                    .unwrap_or_else(|| transaction.created_by_user_id.0.to_string());
+                let acknowledged_by_name = transaction.acknowledged_by_user_id.map(|user| {
+                    names
+                        .get(&user)
+                        .cloned()
+                        .unwrap_or_else(|| user.0.to_string())
+                });
+                AuditTransaction {
+                    transaction,
+                    events: transaction_events,
+                    created_by_name,
+                    acknowledged_by_name,
+                }
+            })
+            .collect();
+        transactions.sort_by_key(|item| {
+            (
+                item.transaction.paid_at,
+                item.transaction.created_at,
+                item.transaction.id.0,
+            )
+        });
+        let pack = AuditPack {
+            project_name: header.name,
+            project_location: header.location,
+            project_status: header.status,
+            generated_at: Utc::now(),
+            requested_by,
+            summary: budget.summary,
+            milestones: budget.milestones,
+            transactions,
+        };
+        self.exporter.export(request.format, &pack).await
+    }
 }
 
 #[cfg(test)]
@@ -437,12 +634,12 @@ mod tests {
     use super::*;
     use crate::in_memory::{BrokenStorage, InMemory, IndestructibleStorage, MemoryStorage};
     use chrono::{Duration, NaiveDate};
-    use propty_core::{MilestoneId, Money, TransactionDirection};
+    use propty_core::{MilestoneId, Money, ProjectStatus, TransactionDirection};
 
     type Roles = HashMap<(WorkspaceId, UserId), Vec<Role>>;
 
     #[derive(Clone, Default)]
-    struct TestAccess(Arc<Mutex<Roles>>);
+    struct TestAccess(Arc<Mutex<Roles>>, Arc<Mutex<HashMap<UserId, String>>>);
 
     impl TestAccess {
         fn grant(&self, workspace: WorkspaceId, user: UserId, role: Role) {
@@ -452,6 +649,10 @@ mod tests {
                 .entry((workspace, user))
                 .or_default()
                 .push(role);
+        }
+
+        fn set_name(&self, user: UserId, name: &str) {
+            self.1.lock().unwrap().insert(user, name.to_owned());
         }
     }
 
@@ -470,12 +671,18 @@ mod tests {
                 .cloned()
                 .unwrap_or_default())
         }
+
+        async fn name_of(&self, user: UserId) -> Result<Option<String>, AppError> {
+            Ok(self.1.lock().unwrap().get(&user).cloned())
+        }
     }
 
     #[derive(Clone, Default)]
     struct TestProjects {
         projects: Arc<Mutex<HashMap<ProjectId, WorkspaceId>>>,
         milestones: Arc<Mutex<HashMap<MilestoneId, ProjectId>>>,
+        headers: Arc<Mutex<HashMap<ProjectId, ProjectHeader>>>,
+        milestone_details: Arc<Mutex<HashMap<MilestoneId, ProjectMilestone>>>,
     }
 
     #[async_trait]
@@ -494,6 +701,28 @@ mod tests {
         ) -> Result<bool, AppError> {
             Ok(self.milestones.lock().unwrap().get(&milestone) == Some(&project))
         }
+
+        async fn project_header(
+            &self,
+            project: ProjectId,
+        ) -> Result<Option<ProjectHeader>, AppError> {
+            Ok(self.headers.lock().unwrap().get(&project).cloned())
+        }
+
+        async fn project_milestones(
+            &self,
+            project: ProjectId,
+        ) -> Result<Vec<ProjectMilestone>, AppError> {
+            let members = self.milestones.lock().unwrap();
+            let details = self.milestone_details.lock().unwrap();
+            let mut found: Vec<ProjectMilestone> = details
+                .iter()
+                .filter(|(id, _)| members.get(id) == Some(&project))
+                .map(|(_, milestone)| milestone.clone())
+                .collect();
+            found.sort_by_key(|milestone| milestone.sequence_order);
+            Ok(found)
+        }
     }
 
     #[derive(Clone, Default)]
@@ -507,8 +736,39 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct RecordingExporter(Arc<Mutex<Vec<(AuditFormat, AuditPack)>>>);
+
+    impl RecordingExporter {
+        fn last(&self) -> (AuditFormat, AuditPack) {
+            self.0.lock().unwrap().last().cloned().expect("an export")
+        }
+    }
+
+    #[async_trait]
+    impl AuditExportPort for RecordingExporter {
+        async fn export(
+            &self,
+            format: AuditFormat,
+            pack: &AuditPack,
+        ) -> Result<ExportedAudit, AppError> {
+            self.0.lock().unwrap().push((format, pack.clone()));
+            let (extension, content_type) = match format {
+                AuditFormat::Csv => ("csv", "text/csv"),
+                AuditFormat::Pdf => ("pdf", "application/pdf"),
+            };
+            let slug = pack.project_name.to_lowercase().replace(' ', "-");
+            Ok(ExportedAudit {
+                bytes: format!("{format:?}:{}", pack.transactions.len()).into_bytes(),
+                filename: format!("propty-audit-{slug}-fixture.{extension}"),
+                content_type: content_type.into(),
+            })
+        }
+    }
+
     struct World {
         service: LedgerService,
+        exporter: RecordingExporter,
         store: InMemory,
         storage: MemoryStorage,
         access: TestAccess,
@@ -535,20 +795,43 @@ mod tests {
         let project = ProjectId(Uuid::new_v4());
         let milestone = MilestoneId(Uuid::new_v4());
         projects.projects.lock().unwrap().insert(project, workspace);
+        access.set_name(developer, "Developer");
+        access.set_name(client, "Client");
         projects
             .milestones
             .lock()
             .unwrap()
             .insert(milestone, project);
+        projects.headers.lock().unwrap().insert(
+            project,
+            ProjectHeader {
+                name: "Lekki Villa".into(),
+                location: Some("Plot 7, Lekki".into()),
+                status: ProjectStatus::InProgress,
+                planned_budget: ngn(100_000_000),
+            },
+        );
+        projects.milestone_details.lock().unwrap().insert(
+            milestone,
+            ProjectMilestone {
+                id: milestone,
+                title: "Foundation".into(),
+                sequence_order: 1,
+                allocated_budget: Some(ngn(50_000_000)),
+            },
+        );
+        let exporter = RecordingExporter::default();
         let service = LedgerService::new(
             Arc::new(store.clone()),
             Arc::new(access.clone()),
             Arc::new(projects.clone()),
             Arc::new(storage.clone()),
             Arc::new(notifications.clone()),
+            Arc::new(exporter.clone()),
         );
         World {
             service,
+            exporter,
             store,
             storage,
             access,
@@ -1110,6 +1393,7 @@ mod tests {
             Arc::new(projects),
             Arc::new(storage.clone()),
             Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingExporter::default()),
         );
         let mut request = LogTransaction {
             scope_type: LedgerScopeType::Project,
@@ -1219,6 +1503,7 @@ mod tests {
             Arc::new(projects),
             Arc::new(BrokenStorage),
             Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingExporter::default()),
         );
         let mut request = payload_for(&world);
         request.scope_id = ScopeId(project.0);
@@ -1476,5 +1761,240 @@ mod tests {
         let tx = client_logs(&world).await;
         assert_eq!(tx.scope_id, ScopeId(world.project.0));
         assert_eq!(tx.workspace_id, world.workspace);
+    }
+    async fn log_amount(world: &World, amount: i64, milestone: Option<MilestoneId>) -> Transaction {
+        let mut request = payload_for(world);
+        request.amount = ngn(amount);
+        request.milestone_id = milestone;
+        world
+            .service
+            .log_transaction(world.client, request)
+            .await
+            .expect("a logged entry")
+    }
+
+    #[tokio::test]
+    async fn the_budget_summary_moves_money_only_on_verification_and_breaks_down_milestones() {
+        let world = world();
+        let s = &world.service;
+        let verified = log_amount(&world, 30_000_000, Some(world.milestone)).await;
+        let before = s
+            .get_project_budget_summary(world.client, world.project)
+            .await
+            .expect("summary before verify");
+        assert_eq!(before.summary.verified_paid, ngn(0));
+        assert_eq!(before.summary.pending_amount, ngn(30_000_000));
+        assert_eq!(before.summary.remaining_budget, ngn(100_000_000));
+        s.verify_transaction(world.developer, verified.id)
+            .await
+            .expect("verified");
+        let after = s
+            .get_project_budget_summary(world.client, world.project)
+            .await
+            .expect("summary after verify");
+        assert_eq!(after.summary.verified_paid, ngn(30_000_000));
+        assert_eq!(after.summary.pending_amount, ngn(0));
+        assert_eq!(after.summary.remaining_budget, ngn(70_000_000));
+        assert_eq!(after.summary.percent_funded, 30.0);
+
+        let _pending_linked = log_amount(&world, 20_000_000, Some(world.milestone)).await;
+        let _pending_unassigned = log_amount(&world, 5_000_000, None).await;
+        let disputed = log_amount(&world, 15_000_000, Some(world.milestone)).await;
+        s.dispute_transaction(world.developer, disputed.id, "wrong".into())
+            .await
+            .expect("disputed");
+        let voided = log_amount(&world, 40_000_000, Some(world.milestone)).await;
+        s.void_transaction(world.client, voided.id)
+            .await
+            .expect("voided");
+
+        let report = s
+            .get_project_budget_summary(world.client, world.project)
+            .await
+            .expect("summary");
+        let summary = &report.summary;
+        assert_eq!(summary.currency, "NGN".parse().expect("currency"));
+        assert_eq!(summary.planned_budget, ngn(100_000_000));
+        assert_eq!(summary.verified_paid, ngn(30_000_000));
+        assert_eq!(summary.pending_amount, ngn(25_000_000));
+        assert_eq!(summary.disputed_amount, ngn(15_000_000));
+        assert_eq!(summary.remaining_budget, ngn(70_000_000));
+        assert_eq!((summary.verified_count, summary.pending_count), (1, 2));
+        assert_eq!((summary.disputed_count, summary.voided_count), (1, 1));
+        assert_eq!(report.milestones.len(), 1);
+        let milestone = &report.milestones[0];
+        assert_eq!(milestone.title, "Foundation");
+        assert_eq!(milestone.allocated_budget, Some(ngn(50_000_000)));
+        assert_eq!(milestone.verified_paid, ngn(30_000_000));
+        assert_eq!(milestone.pending_amount, ngn(20_000_000));
+        assert_eq!(milestone.disputed_amount, ngn(15_000_000));
+        assert_eq!(milestone.remaining_budget, Some(ngn(20_000_000)));
+
+        let manager = member(&world, Role::PropertyManager);
+        assert_eq!(
+            code(s.get_project_budget_summary(manager, world.project).await),
+            "forbidden"
+        );
+        let outsider = UserId(Uuid::new_v4());
+        assert_eq!(
+            message(s.get_project_budget_summary(outsider, world.project).await),
+            "workspace not found"
+        );
+        assert_eq!(
+            message(
+                s.get_project_budget_summary(world.client, ProjectId(Uuid::new_v4()))
+                    .await
+            ),
+            "project not found"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_currency_breaks_the_rollup_cleanly() {
+        let world = world();
+        let mut request = payload_for(&world);
+        request.amount = Money::new(100, "USD".parse().expect("currency"));
+        world
+            .service
+            .log_transaction(world.client, request)
+            .await
+            .expect("logged in USD");
+        let error = world
+            .service
+            .get_project_budget_summary(world.client, world.project)
+            .await
+            .expect_err("mixed currencies");
+        assert_eq!(error.parts().0, 409, "{error}");
+        assert!(error.parts().2.contains("USD"), "{error}");
+        assert!(error.parts().2.contains("NGN"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_audit_pack_exports_csv_and_pdf_with_names_filters_and_voided_toggle() {
+        let world = world();
+        world.access.set_name(world.client, "Ada Client");
+        world.access.set_name(world.developer, "Grace Developer");
+        let s = &world.service;
+        let verified = log_amount(&world, 50_000_000, Some(world.milestone)).await;
+        s.verify_transaction(world.developer, verified.id)
+            .await
+            .expect("verified");
+        let disputed = log_amount(&world, 15_000_000, Some(world.milestone)).await;
+        s.dispute_transaction(world.developer, disputed.id, "wrong ref".into())
+            .await
+            .expect("disputed");
+        let voided = log_amount(&world, 10_000_000, None).await;
+        s.void_transaction(world.client, voided.id)
+            .await
+            .expect("voided");
+        // Give each entry a distinct reference for the export assertions.
+        world.store.edit(|data| {
+            for transaction in &mut data.transactions {
+                match transaction.id {
+                    id if id == verified.id => transaction.payment_reference = "VER-REF".into(),
+                    id if id == disputed.id => transaction.payment_reference = "DIS-REF".into(),
+                    id if id == voided.id => transaction.payment_reference = "VOID-REF".into(),
+                    _ => {}
+                }
+            }
+        });
+
+        let export = |format, include_voided, status| ExportAuditPack {
+            project: world.project,
+            format,
+            include_voided,
+            status,
+        };
+        let csv = s
+            .export_project_audit_pack(world.client, export(AuditFormat::Csv, false, None))
+            .await
+            .expect("csv");
+        assert_eq!(csv.content_type, "text/csv");
+        assert!(csv.filename.starts_with("propty-audit-lekki-villa-"));
+        assert!(csv.filename.ends_with(".csv"));
+        let (format, pack) = world.exporter.last();
+        assert!(matches!(format, AuditFormat::Csv));
+        assert_eq!(pack.project_name, "Lekki Villa");
+        assert_eq!(pack.milestones.len(), 1);
+        let references: Vec<&str> = pack
+            .transactions
+            .iter()
+            .map(|entry| entry.transaction.payment_reference.as_str())
+            .collect();
+        assert!(references.contains(&"VER-REF"));
+        assert!(references.contains(&"DIS-REF"));
+        assert!(
+            !references.contains(&"VOID-REF"),
+            "voided is excluded by default"
+        );
+        let verified_entry = pack
+            .transactions
+            .iter()
+            .find(|entry| entry.transaction.payment_reference == "VER-REF")
+            .expect("verified entry");
+        assert_eq!(verified_entry.created_by_name, "Ada Client");
+        assert_eq!(
+            verified_entry.acknowledged_by_name.as_deref(),
+            Some("Grace Developer")
+        );
+        assert_eq!(verified_entry.events.len(), 2);
+        assert_eq!(pack.summary.verified_paid, ngn(50_000_000));
+
+        let with_voided = s
+            .export_project_audit_pack(world.client, export(AuditFormat::Csv, true, None))
+            .await
+            .expect("csv with voided");
+        assert_eq!(with_voided.content_type, "text/csv");
+        let (_, pack) = world.exporter.last();
+        let references: Vec<&str> = pack
+            .transactions
+            .iter()
+            .map(|entry| entry.transaction.payment_reference.as_str())
+            .collect();
+        assert!(references.contains(&"VOID-REF"));
+        assert_eq!(pack.transactions.len(), 3);
+
+        let only_verified = s
+            .export_project_audit_pack(
+                world.client,
+                export(AuditFormat::Csv, true, Some(TransactionStatus::Verified)),
+            )
+            .await
+            .expect("filtered");
+        assert_eq!(only_verified.content_type, "text/csv");
+        let (_, pack) = world.exporter.last();
+        assert_eq!(pack.transactions.len(), 1);
+        assert_eq!(
+            pack.transactions[0].transaction.payment_reference,
+            "VER-REF"
+        );
+
+        let pdf = s
+            .export_project_audit_pack(world.client, export(AuditFormat::Pdf, true, None))
+            .await
+            .expect("pdf");
+        assert_eq!(pdf.content_type, "application/pdf");
+        assert!(pdf.filename.ends_with(".pdf"));
+        let (format, pack) = world.exporter.last();
+        assert!(matches!(format, AuditFormat::Pdf));
+        assert_eq!(pack.transactions.len(), 3);
+        assert!(
+            pack.transactions
+                .iter()
+                .any(|entry| entry.created_by_name == "Ada Client")
+        );
+
+        let manager = member(&world, Role::PropertyManager);
+        let error = s
+            .export_project_audit_pack(manager, export(AuditFormat::Csv, false, None))
+            .await
+            .expect_err("manager");
+        assert_eq!(error.parts().1, "forbidden");
+        let outsider = UserId(Uuid::new_v4());
+        let error = s
+            .export_project_audit_pack(outsider, export(AuditFormat::Csv, false, None))
+            .await
+            .expect_err("outsider");
+        assert_eq!(error.parts().2, "workspace not found");
     }
 }

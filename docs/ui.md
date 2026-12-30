@@ -225,6 +225,12 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.grid`        | a list of cards that wraps from one to three across        |
 | `.project`     | a `.card` that is a link, for the project list            |
 | `.progress`    | a progress bar with one `span` whose `width` is a percentage |
+| `.budget-summary` | the budget rollup card at the top of a project page |
+| `.kpi-grid` / `.kpi` | four KPI cells; use `.kpi-label`, `.kpi-value`, and `.kpi-note` inside, with `.kpi-verified`, `.kpi-pending`, or `.kpi-negative` on a value |
+| `.budget-bar`  | the segmented funding bar; two spans use `.budget-bar-verified` and `.budget-bar-pending` |
+| `.budget-panel` | the milestone budget table and export controls inside the ledger tab |
+| `.export-controls` / `.export-toggle` | the include-voided checkbox and export buttons |
+| `.budget-table` / `.num` | the milestone budget table; right-align and monospace amounts with `.num` |
 | `.milestones` / `.milestone` | an ordered list of milestone rows with a number |
 | `.post`        | the form that posts a site update, inside a card           |
 | `.timeline` / `.entry` | the site feed: a line on the left, one entry per update |

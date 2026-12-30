@@ -941,3 +941,107 @@ form {
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
 }
+
+/* ---------- budget rollup ---------- */
+
+.budget-summary {
+  display: grid;
+  gap: var(--s-4);
+}
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--s-3);
+}
+
+.kpi {
+  display: grid;
+  gap: var(--s-1);
+  padding: var(--s-3);
+  background: var(--sheet-dim);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.kpi-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--slate);
+}
+
+.kpi-value {
+  font-family: var(--font-mono);
+  font-size: var(--text-xl);
+  line-height: 1.2;
+  color: var(--ink);
+}
+
+.kpi-verified {
+  color: var(--patina-deep);
+}
+
+.kpi-pending {
+  color: var(--brass);
+}
+
+.kpi-negative {
+  color: var(--brick);
+}
+
+.kpi-note {
+  font-size: var(--text-xs);
+  color: var(--slate);
+}
+
+.budget-bar {
+  display: flex;
+  height: 0.75rem;
+  overflow: hidden;
+  background: var(--sheet-dim);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+
+.budget-bar-verified {
+  background: var(--patina);
+}
+
+.budget-bar-pending {
+  background: var(--brass);
+}
+
+.budget-counts {
+  margin: 0;
+}
+
+.budget-panel {
+  display: grid;
+  gap: var(--s-3);
+}
+
+.export-controls {
+  align-items: center;
+}
+
+.export-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: var(--text-sm);
+  color: var(--slate);
+}
+
+.table .num {
+  font-family: var(--font-mono);
+  text-align: right;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

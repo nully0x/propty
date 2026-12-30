@@ -15,6 +15,7 @@ use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
 use propty_identity::adapters::http::{CookieOptions, router as identity_router};
 use propty_identity::adapters::postgres::Postgres as IdentityStore;
 use propty_ledger::LedgerService;
+use propty_ledger::adapters::export::AuditExporter;
 use propty_ledger::adapters::http::router as ledger_router;
 use propty_ledger::adapters::notify::LogNotifications;
 use propty_ledger::adapters::postgres::Postgres as LedgerStore;
@@ -118,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(ProjectDirectoryBridge(project_directory)),
         storage,
         Arc::new(LogNotifications),
+        Arc::new(AuditExporter),
     ));
     let app = router(
         AppState {
@@ -212,6 +214,7 @@ mod tests {
             Arc::new(ProjectDirectoryBridge(directory)),
             Arc::new(LocalDisk::new(folder)),
             Arc::new(LogNotifications),
+            Arc::new(AuditExporter),
         ));
         AppState {
             identity,

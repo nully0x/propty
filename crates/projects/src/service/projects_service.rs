@@ -702,6 +702,41 @@ impl ProjectDirectory for ProjectsService {
         tx.commit().await?;
         Ok(found)
     }
+
+    async fn project_header(&self, project: ProjectId) -> Result<Option<ProjectHeader>, AppError> {
+        let mut tx = self.transactor.begin().await?;
+        let found = tx
+            .find_project(project)
+            .await?
+            .map(|project| ProjectHeader {
+                name: project.name,
+                location: project.location,
+                status: project.status,
+                planned_budget: project.planned_budget,
+            });
+        tx.commit().await?;
+        Ok(found)
+    }
+
+    async fn project_milestones(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<ProjectMilestone>, AppError> {
+        let mut tx = self.transactor.begin().await?;
+        let found = tx
+            .list_project_milestones(project)
+            .await?
+            .into_iter()
+            .map(|milestone| ProjectMilestone {
+                id: milestone.id,
+                title: milestone.title,
+                sequence_order: milestone.sequence_order,
+                allocated_budget: milestone.allocated_budget,
+            })
+            .collect();
+        tx.commit().await?;
+        Ok(found)
+    }
 }
 
 #[cfg(test)]

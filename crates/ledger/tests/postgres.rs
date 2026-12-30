@@ -666,3 +666,130 @@ async fn listing_filters_scopes_and_pages_by_keyset(pool: PgPool) {
     );
     ctx.commit().await.expect("commit");
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn aggregation_groups_exact_sums_and_events_load_in_one_batch(pool: PgPool) {
+    let postgres = Postgres::new(pool.clone());
+    let (owner, workspace) = owner_with_workspace(&pool).await;
+    let (project, milestone) = project_with_milestone(&pool, workspace, owner).await;
+    let (other_project, _) = project_with_milestone(&pool, workspace, owner).await;
+    let second_milestone = MilestoneId(Uuid::new_v4());
+    sqlx::query("insert into milestones (id, project_id, title, sequence_order) values ($1, $2, 'Framing', 2)")
+        .bind(second_milestone.0)
+        .bind(project.0)
+        .execute(&pool)
+        .await
+        .expect("a second milestone");
+    let base = DateTime::from_timestamp_micros(1_767_225_600_123_456).expect("a date");
+
+    let mut entries = Vec::new();
+    for (index, (scope, milestone_id, status, cents)) in [
+        (project, Some(milestone), TransactionStatus::Pending, 1),
+        (project, Some(milestone), TransactionStatus::Pending, 2),
+        (project, Some(milestone), TransactionStatus::Verified, 750),
+        (project, None, TransactionStatus::Disputed, 300),
+        (
+            project,
+            Some(second_milestone),
+            TransactionStatus::Voided,
+            400,
+        ),
+        (
+            other_project,
+            Some(milestone),
+            TransactionStatus::Pending,
+            999,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut tx = transaction(
+            workspace,
+            owner,
+            Role::Client,
+            scope,
+            milestone_id,
+            base + Duration::seconds(index as i64),
+        );
+        tx.amount = ngn(cents);
+        match status {
+            TransactionStatus::Verified => {
+                tx.status = TransactionStatus::Verified;
+                tx.acknowledged_by_user_id = Some(owner);
+                tx.acknowledged_by_role = Some(Role::Developer);
+                tx.acknowledged_at = Some(base);
+            }
+            TransactionStatus::Disputed => {
+                tx.status = TransactionStatus::Disputed;
+                tx.dispute_reason = Some("wrong".into());
+            }
+            TransactionStatus::Voided => tx.status = TransactionStatus::Voided,
+            TransactionStatus::Pending => {}
+        }
+        let created = event(
+            &tx,
+            TransactionEventType::Created,
+            owner,
+            Role::Client,
+            None,
+            tx.created_at,
+        );
+        let mut ctx = postgres.begin().await.expect("begin");
+        ctx.create_transaction(&tx, &created).await.expect("create");
+        ctx.commit().await.expect("commit");
+        entries.push(tx.id);
+    }
+
+    let mut ctx = postgres.begin().await.expect("begin");
+    let buckets = ctx
+        .aggregate_scope(workspace, LedgerScopeType::Project, ScopeId(project.0))
+        .await
+        .expect("aggregate");
+    let mut summaries: Vec<(&str, String, i64, i64)> = buckets
+        .iter()
+        .map(|bucket| {
+            let label = match bucket.milestone_id {
+                Some(id) if id == milestone => "foundation",
+                Some(id) if id == second_milestone => "framing",
+                Some(_) => "unknown",
+                None => "none",
+            };
+            (
+                label,
+                bucket.status.as_str().to_owned(),
+                bucket.total.minor_units,
+                bucket.count,
+            )
+        })
+        .collect();
+    summaries.sort();
+    assert_eq!(
+        summaries,
+        vec![
+            ("foundation", "pending".into(), 3, 2),
+            ("foundation", "verified".into(), 750, 1),
+            ("framing", "voided".into(), 400, 1),
+            ("none", "disputed".into(), 300, 1),
+        ],
+        "grouped by milestone and status, exact cents, other projects excluded"
+    );
+
+    let events = ctx
+        .events_for_transactions(&entries[..3])
+        .await
+        .expect("events batch");
+    assert_eq!(events.len(), 3);
+    assert!(
+        events
+            .iter()
+            .all(|e| entries[..3].contains(&e.transaction_id))
+    );
+    assert!(
+        ctx.events_for_transactions(&[])
+            .await
+            .expect("empty")
+            .is_empty()
+    );
+    ctx.commit().await.expect("commit");
+}

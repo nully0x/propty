@@ -371,6 +371,43 @@ export interface TransactionQuery {
   cursor?: string;
 }
 
+export interface MilestoneBudgetBreakdown {
+  milestoneId: string;
+  title: string;
+  sequenceOrder: number;
+  allocatedBudget: string | null;
+  verifiedPaid: string;
+  pendingAmount: string;
+  disputedAmount: string;
+  remainingBudget: string | null;
+}
+
+export interface BudgetSummary {
+  currency: string;
+  plannedBudget: string;
+  verifiedPaid: string;
+  pendingAmount: string;
+  disputedAmount: string;
+  remainingBudget: string;
+  percentFunded: number;
+  verifiedCount: number;
+  pendingCount: number;
+  disputedCount: number;
+  voidedCount: number;
+  milestones: MilestoneBudgetBreakdown[];
+}
+
+export interface AuditExportQuery {
+  format: 'csv' | 'pdf';
+  includeVoided?: boolean;
+  status?: TransactionStatus;
+}
+
+export interface ExportedAudit {
+  blob: Blob;
+  filename: string;
+}
+
 const projectStatuses: readonly ProjectStatus[] = ['planning', 'in_progress', 'on_hold', 'completed', 'archived'];
 const milestoneStatuses: readonly MilestoneStatus[] = ['not_started', 'in_progress', 'completed'];
 
@@ -509,6 +546,38 @@ function parseTransactionPage(value: unknown): TransactionPage {
   return { items: list(page.items).map(parseTransaction), nextCursor: nullableText(page.next_cursor) };
 }
 
+function parseMilestoneBudget(value: unknown): MilestoneBudgetBreakdown {
+  const m = record(value);
+  return {
+    milestoneId: text(m.milestone_id),
+    title: text(m.title),
+    sequenceOrder: integer(m.sequence_order),
+    allocatedBudget: nullableText(m.allocated_budget),
+    verifiedPaid: text(m.verified_paid),
+    pendingAmount: text(m.pending_amount),
+    disputedAmount: text(m.disputed_amount),
+    remainingBudget: nullableText(m.remaining_budget),
+  };
+}
+
+function parseBudgetSummary(value: unknown): BudgetSummary {
+  const b = record(value);
+  return {
+    currency: text(b.currency),
+    plannedBudget: text(b.planned_budget),
+    verifiedPaid: text(b.verified_paid),
+    pendingAmount: text(b.pending_amount),
+    disputedAmount: text(b.disputed_amount),
+    remainingBudget: text(b.remaining_budget),
+    percentFunded: Number(b.percent_funded),
+    verifiedCount: integer(b.verified_count),
+    pendingCount: integer(b.pending_count),
+    disputedCount: integer(b.disputed_count),
+    voidedCount: integer(b.voided_count),
+    milestones: list(b.milestones).map(parseMilestoneBudget),
+  };
+}
+
 /** The fields that were set; `null` is a value and stays, `undefined` means absent. */
 function present(payload: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== undefined));
@@ -546,6 +615,21 @@ function send(method: string, payload?: unknown): RequestInit {
   return payload === undefined
     ? { method, headers }
     : { method, headers, body: JSON.stringify(payload) };
+}
+
+async function callBinary(url: string, init: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await transport(url, { credentials: 'same-origin', ...init });
+  } catch {
+    throw new ApiError(0, 'network', 'The server did not answer.');
+  }
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null);
+    const detail = record(record(body).error);
+    throw new ApiError(response.status, text(detail.code), text(detail.message));
+  }
+  return response;
 }
 
 export const api = {
@@ -800,6 +884,22 @@ export const api = {
 
     voidTransaction(id: string): Promise<Transaction> {
       return request(LEDGER, `/transactions/${id}/void`, send('POST'), parseTransaction);
+    },
+
+    budgetSummary(projectId: string): Promise<BudgetSummary> {
+      return request(LEDGER, `/projects/${projectId}/summary`, send('GET'), parseBudgetSummary);
+    },
+
+    async exportAuditPack(projectId: string, query: AuditExportQuery): Promise<ExportedAudit> {
+      const params = new URLSearchParams();
+      params.set('format', query.format);
+      params.set('include_voided', String(query.includeVoided ?? false));
+      if (query.status !== undefined) params.set('status', query.status);
+      const response = await callBinary(`${LEDGER}/projects/${projectId}/export?${params}`, send('GET'));
+      const filename =
+        response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ??
+        `propty-audit.${query.format}`;
+      return { blob: await response.blob(), filename };
     },
   },
 };

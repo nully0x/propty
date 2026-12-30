@@ -12,6 +12,14 @@ use crate::ports::outbound::SessionResolver;
 pub fn router(ledger: Arc<dyn LedgerUseCases>, sessions: Arc<dyn SessionResolver>) -> Router {
     Router::new()
         .route(
+            "/projects/{project_id}/summary",
+            get(handlers::get_budget_summary),
+        )
+        .route(
+            "/projects/{project_id}/export",
+            get(handlers::export_audit_pack),
+        )
+        .route(
             "/projects/{project_id}/transactions",
             post(handlers::log_transaction)
                 .layer(DefaultBodyLimit::max(handlers::PROOF_BODY_LIMIT))

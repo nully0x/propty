@@ -657,3 +657,103 @@ describe('ledger api client', () => {
     expect(error.message).toBe('the creator cannot verify their own transaction');
   });
 });
+
+const budgetSummary = {
+  currency: 'NGN',
+  planned_budget: '1000000.00',
+  verified_paid: '650000.00',
+  pending_amount: '0.00',
+  disputed_amount: '0.00',
+  remaining_budget: '350000.00',
+  percent_funded: 65,
+  verified_count: 1,
+  pending_count: 0,
+  disputed_count: 0,
+  voided_count: 0,
+  milestones: [
+    {
+      milestone_id: 'm1',
+      title: 'Foundation',
+      sequence_order: 1,
+      allocated_budget: '500000.00',
+      verified_paid: '650000.00',
+      pending_amount: '0.00',
+      disputed_amount: '0.00',
+      remaining_budget: '-150000.00',
+    },
+  ],
+};
+
+describe('ledger budget and audit export api', () => {
+  it('reads the budget summary with its milestone breakdown', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, budgetSummary, capture);
+
+    const summary = await api.ledger.budgetSummary('p1');
+
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/summary');
+    expect(capture.calls[0].init.method).toBe('GET');
+    expect(summary.plannedBudget).toBe('1000000.00');
+    expect(summary.verifiedPaid).toBe('650000.00');
+    expect(summary.remainingBudget).toBe('350000.00');
+    expect(summary.percentFunded).toBe(65);
+    expect(summary.milestones[0]).toEqual({
+      milestoneId: 'm1',
+      title: 'Foundation',
+      sequenceOrder: 1,
+      allocatedBudget: '500000.00',
+      verifiedPaid: '650000.00',
+      pendingAmount: '0.00',
+      disputedAmount: '0.00',
+      remainingBudget: '-150000.00',
+    });
+  });
+
+  it('downloads a CSV audit pack with the filename from the response header', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response('Date,Reference\r\n2026-03-02,VER-REF\r\n', {
+        status: 200,
+        headers: {
+          'content-type': 'text/csv',
+          'content-disposition': 'attachment; filename="propty-audit-lekki-villa-2026-12-30.csv"',
+        },
+      });
+    });
+
+    const file = await api.ledger.exportAuditPack('p1', { format: 'csv' });
+
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/export?format=csv&include_voided=false');
+    expect(capture.calls[0].init.method).toBe('GET');
+    expect(file.filename).toBe('propty-audit-lekki-villa-2026-12-30.csv');
+    expect(await file.blob.text()).toContain('VER-REF');
+  });
+
+  it('passes include_voided and status, and downloads a PDF', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response('%PDF-1.4 report', {
+        status: 200,
+        headers: {
+          'content-type': 'application/pdf',
+          'content-disposition': 'attachment; filename="propty-audit-lekki-villa-2026-12-30.pdf"',
+        },
+      });
+    });
+
+    const file = await api.ledger.exportAuditPack('p1', { format: 'pdf', includeVoided: true, status: 'verified' });
+
+    expect(capture.calls[0].url).toBe('/api/v1/ledger/projects/p1/export?format=pdf&include_voided=true&status=verified');
+    expect(file.filename.endsWith('.pdf')).toBe(true);
+    expect(await file.blob.text()).toContain('%PDF-1.4');
+  });
+
+  it('turns an export error into an ApiError', async () => {
+    transport(409, { error: { code: 'conflict', message: 'transactions in USD do not match the project currency NGN' } }, { calls: [] });
+    const error = (await api.ledger.exportAuditPack('p1', { format: 'csv' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.status).toBe(409);
+    expect(error.code).toBe('conflict');
+  });
+});

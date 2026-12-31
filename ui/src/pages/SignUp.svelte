@@ -63,7 +63,7 @@
       {/snippet}
     </Field>
     <fieldset class="choice">
-      <legend>I work as</legend>
+      <legend>I am a?</legend>
       {#each roles as role (role.value)}
         <label><input type="radio" bind:group={startingRole} value={role.value} /> {role.label}</label>
       {/each}

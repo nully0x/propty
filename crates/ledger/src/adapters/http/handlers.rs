@@ -40,8 +40,16 @@ fn parse_amount(text: &str) -> Result<i64, AppError> {
 }
 
 fn parse_currency(text: &str) -> Result<Currency, AppError> {
-    text.parse()
-        .map_err(|_| AppError::validation("currency", "three uppercase ISO 4217 letters"))
+    let parsed: Currency = text
+        .parse()
+        .map_err(|_| AppError::validation("currency", "three uppercase ISO 4217 letters"))?;
+    if !parsed.is_supported() {
+        return Err(AppError::validation(
+            "currency",
+            &format!("one of {}", Currency::supported_list()),
+        ));
+    }
+    Ok(parsed)
 }
 
 const DIRECTIONS: [&str; 3] = ["payment_in", "expense_out", "rent_payment"];

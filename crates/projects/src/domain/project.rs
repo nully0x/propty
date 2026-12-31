@@ -1,5 +1,5 @@
 use chrono::{DateTime, NaiveDate, Utc};
-use propty_core::{AppError, Money, ProjectId, ProjectStatus, UserId, WorkspaceId};
+use propty_core::{AppError, Currency, Money, ProjectId, ProjectStatus, UserId, WorkspaceId};
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -69,6 +69,17 @@ pub fn check_budget(budget: &Money) -> Result<(), AppError> {
     Ok(())
 }
 
+pub fn check_currency(currency: &Currency) -> Result<(), AppError> {
+    if currency.is_supported() {
+        Ok(())
+    } else {
+        Err(AppError::validation(
+            "currency",
+            &format!("one of {}", Currency::supported_list()),
+        ))
+    }
+}
+
 /// A completed or archived project takes no new work.
 pub fn check_open(status: ProjectStatus) -> Result<(), AppError> {
     match status {
@@ -98,6 +109,22 @@ mod tests {
                 (status, message)
             }
         }
+    }
+
+    #[test]
+    fn currency_is_limited_to_the_supported_two_decimal_codes() {
+        for code in Currency::SUPPORTED {
+            assert!(check_currency(&code.parse().unwrap()).is_ok(), "{code}");
+        }
+        let error = check_currency(&"XAF".parse().unwrap()).unwrap_err();
+        assert_eq!(
+            error.parts(),
+            (
+                400,
+                "bad_request",
+                format!("currency must be one of {}", Currency::supported_list())
+            )
+        );
     }
 
     #[test]

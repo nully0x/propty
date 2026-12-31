@@ -52,5 +52,5 @@ pub fn cleared_cookie(options: &CookieOptions) -> HeaderValue {
 
 pub fn scope_type(text: &str) -> Result<ScopeType, AppError> {
     text.parse()
-        .map_err(|_| AppError::validation("scope_type", "workspace or property"))
+        .map_err(|_| AppError::validation("scope_type", "workspace, project, or asset"))
 }

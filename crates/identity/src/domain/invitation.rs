@@ -35,17 +35,18 @@ pub enum InviteRefusal {
 pub fn allowed_scopes(caller: Role, target: Role) -> Option<&'static [ScopeType]> {
     use Role::*;
     match (caller, target) {
-        (Developer, Client) | (Client, Developer) => Some(&[ScopeType::Workspace]),
-        (Client, PropertyManager) => Some(&[ScopeType::Workspace, ScopeType::Property]),
-        (Client, Tenant) | (PropertyManager, Tenant) => Some(&[ScopeType::Property]),
+        (WorkspaceAdmin, Developer) => Some(&[ScopeType::Project]),
+        (WorkspaceAdmin, Client) => Some(&[ScopeType::Project, ScopeType::Asset]),
+        (WorkspaceAdmin, PropertyManager | Tenant) => Some(&[ScopeType::Asset]),
+        (Developer, Client) | (Client, Developer) => Some(&[ScopeType::Project]),
+        (Client, PropertyManager | Tenant) | (PropertyManager, Tenant) => Some(&[ScopeType::Asset]),
         _ => None,
     }
 }
 
 /// Whether `caller` may invite anyone at all.
 pub fn may_invite(caller: Role) -> bool {
-    use Role::*;
-    [Client, Developer, PropertyManager, Tenant]
+    Role::ALL
         .into_iter()
         .any(|target| allowed_scopes(caller, target).is_some())
 }
@@ -61,29 +62,37 @@ pub fn check_invitation(caller: Role, target: Role, scope: ScopeType) -> Result<
 
 /// A role and scope that can be put on an invitation or a membership.
 pub fn check_scope(role: Role, scope: Scope) -> Result<(), AppError> {
-    match scope {
-        Scope {
-            scope_type: ScopeType::Property,
-            scope_id: None,
-        } => Err(AppError::validation(
-            "scope_id",
-            "present for a property scope",
-        )),
-        Scope {
-            scope_type: ScopeType::Workspace,
-            scope_id: Some(_),
-        } => Err(AppError::validation(
+    if scope.scope_type == ScopeType::Workspace && scope.scope_id.is_some() {
+        return Err(AppError::validation(
             "scope_id",
             "absent for a workspace scope",
-        )),
-        Scope {
-            scope_type: ScopeType::Workspace,
-            ..
-        } if role == Role::Tenant => Err(AppError::Validation(
-            "a tenant needs a property scope".into(),
-        )),
-        _ => Ok(()),
+        ));
     }
+    if scope.scope_type != ScopeType::Workspace && scope.scope_id.is_none() {
+        return Err(AppError::validation(
+            "scope_id",
+            "present for a project or asset scope",
+        ));
+    }
+    let allowed: &[ScopeType] = match role {
+        Role::WorkspaceAdmin => &[ScopeType::Workspace],
+        Role::Developer => &[ScopeType::Project],
+        Role::Client => &[ScopeType::Project, ScopeType::Asset],
+        Role::PropertyManager | Role::Tenant => &[ScopeType::Asset],
+    };
+    if allowed.contains(&scope.scope_type) {
+        return Ok(());
+    }
+    let need = match role {
+        Role::WorkspaceAdmin => "a workspace scope",
+        Role::Developer => "a project scope",
+        Role::Client => "a project or asset scope",
+        Role::PropertyManager | Role::Tenant => "an asset scope",
+    };
+    Err(AppError::Validation(format!(
+        "a {} needs {need}",
+        role.as_str()
+    )))
 }
 
 /// Only a pending invitation that has not expired can be accepted or used.
@@ -102,7 +111,8 @@ mod tests {
     use uuid::Uuid;
 
     const WS: ScopeType = ScopeType::Workspace;
-    const PROP: ScopeType = ScopeType::Property;
+    const PROJ: ScopeType = ScopeType::Project;
+    const ASSET: ScopeType = ScopeType::Asset;
 
     fn refusal(result: Result<(), AppError>) -> String {
         result
@@ -118,17 +128,21 @@ mod tests {
         for caller in Role::ALL {
             for target in Role::ALL {
                 for scope in ScopeType::ALL {
-                    // The handoff's matrix, written out.
                     let expected = match (caller, target, scope) {
-                        (Developer, Client, WS) => Ok(()),
-                        (Developer, Client, PROP) => Err(InvalidScope),
-                        (Client, Developer, WS) => Ok(()),
-                        (Client, Developer, PROP) => Err(InvalidScope),
-                        (Client, PropertyManager, WS | PROP) => Ok(()),
-                        (Client, Tenant, PROP) => Ok(()),
-                        (Client, Tenant, WS) => Err(InvalidScope),
-                        (PropertyManager, Tenant, PROP) => Ok(()),
-                        (PropertyManager, Tenant, WS) => Err(InvalidScope),
+                        (WorkspaceAdmin, Developer, PROJ)
+                        | (WorkspaceAdmin, Client, PROJ | ASSET)
+                        | (WorkspaceAdmin, PropertyManager | Tenant, ASSET)
+                        | (Developer, Client, PROJ)
+                        | (Client, Developer, PROJ)
+                        | (Client, PropertyManager | Tenant, ASSET)
+                        | (PropertyManager, Tenant, ASSET) => Ok(()),
+                        (WorkspaceAdmin, Developer, WS | ASSET)
+                        | (WorkspaceAdmin, Client, WS)
+                        | (WorkspaceAdmin, PropertyManager | Tenant, WS | PROJ)
+                        | (Developer, Client, WS | ASSET)
+                        | (Client, Developer, WS | ASSET)
+                        | (Client, PropertyManager | Tenant, WS | PROJ)
+                        | (PropertyManager, Tenant, WS | PROJ) => Err(InvalidScope),
                         _ => Err(Forbidden),
                     };
                     assert_eq!(
@@ -143,28 +157,41 @@ mod tests {
 
     #[test]
     fn scope_rules_follow_the_role() {
-        let property = Scope::property(ScopeId(Uuid::new_v4()));
-        check_scope(Role::Tenant, property).expect("a valid scope");
-        check_scope(Role::Client, Scope::workspace()).expect("a valid scope");
-        check_scope(Role::Client, property).expect("a valid scope");
+        let asset = Scope::asset(ScopeId(Uuid::new_v4()));
+        let project = Scope::project(ScopeId(Uuid::new_v4()));
+        check_scope(Role::Tenant, asset).expect("a valid scope");
+        check_scope(Role::Client, asset).expect("a valid scope");
+        check_scope(Role::Client, project).expect("a valid scope");
+        check_scope(Role::Developer, project).expect("a valid scope");
+        check_scope(Role::WorkspaceAdmin, Scope::workspace()).expect("a valid scope");
 
         let tenant_at_workspace = check_scope(Role::Tenant, Scope::workspace()).unwrap_err();
         assert!(
-            matches!(&tenant_at_workspace, AppError::Validation(m) if m.contains("property")),
+            matches!(&tenant_at_workspace, AppError::Validation(m) if m.contains("asset")),
             "{tenant_at_workspace}"
         );
+        let developer_at_asset = check_scope(Role::Developer, asset).unwrap_err();
+        assert!(
+            matches!(&developer_at_asset, AppError::Validation(m) if m.contains("project")),
+            "{developer_at_asset}"
+        );
+        let admin_at_project = check_scope(Role::WorkspaceAdmin, project).unwrap_err();
+        assert!(
+            matches!(&admin_at_project, AppError::Validation(m) if m.contains("workspace")),
+            "{admin_at_project}"
+        );
 
-        let property_without_id = check_scope(
+        let asset_without_id = check_scope(
             Role::Client,
             Scope {
-                scope_type: PROP,
+                scope_type: ASSET,
                 scope_id: None,
             },
         )
         .unwrap_err();
         assert!(
-            matches!(&property_without_id, AppError::Validation(m) if m.contains("scope_id")),
-            "{property_without_id}"
+            matches!(&asset_without_id, AppError::Validation(m) if m.contains("scope_id")),
+            "{asset_without_id}"
         );
 
         let workspace_with_id = check_scope(

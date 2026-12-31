@@ -52,7 +52,8 @@ A session:
       "workspace_id": "uuid",
       "workspace_name": "Acme Homes",
       "workspace_slug": "acme-homes-a1b2",
-      "role": "developer",
+      "workspace_owner_role": "developer",
+      "role": "workspace_admin",
       "scope_type": "workspace",
       "scope_id": null
     }
@@ -68,8 +69,8 @@ An invitation:
   "workspace_id": "uuid",
   "email": "new@example.com",
   "role": "client",
-  "scope_type": "workspace",
-  "scope_id": null,
+  "scope_type": "project",
+  "scope_id": "uuid",
   "status": "pending",
   "expires_at": "…",
   "invited_by": "uuid",
@@ -78,8 +79,13 @@ An invitation:
 }
 ```
 
-Roles are `developer`, `client`, `property_manager`, `tenant`. Scope types
-are `workspace` and `property`; `scope_id` is required for a property scope.
+Roles are `workspace_admin`, `developer`, `client`,
+`property_manager`, and `tenant`. Scope types are `workspace`, `project`, and
+`asset`. Only the workspace owner holds `workspace_admin` at workspace scope.
+Every operational role is scoped to a resource: `developer` to a project,
+`client` to a project or asset, and `property_manager`/`tenant` to an asset.
+`scope_id` is required for project and asset scopes and absent for workspace
+scope.
 
 ### Register
 
@@ -94,9 +100,11 @@ curl -i -X POST localhost:4000/api/v1/identity/register \
   }'
 ```
 
-Creates the account, a workspace, the creator's membership with
-`starting_role` at workspace scope, and a session. `starting_role` is
-`developer` or `client`.
+Creates the account, one personal workspace where the creator is the
+`workspace_admin`, and a session. `starting_role` is `developer` or
+`client`; it is stored as the workspace's `owner_role`, which the owner
+uses on projects in their workspace. Invited users get project- or
+asset-scoped memberships instead of workspace memberships.
 
 | Status | Code | When |
 | --- | --- | --- |
@@ -137,34 +145,39 @@ curl -i -X POST -H 'authorization: Bearer $TOKEN' localhost:4000/api/v1/identity
 ### Create an invitation
 
 ```bash
-curl -i -X POST -H 'authorization: Bearer $DEV' \
+curl -i -X POST -H 'authorization: Bearer $OWNER' \
   localhost:4000/api/v1/identity/workspaces/$WORKSPACE/invitations \
   -H 'content-type: application/json' \
-  -d '{"email":"new@example.com","role":"client","scope_type":"workspace"}'
+  -d '{"email":"new@example.com","role":"client","scope_type":"project","scope_id":"<project uuid>"}'
 ```
 
-For a property scope add `"scope_id": "<property uuid>"`.
+Operational invitations always name a project or asset in the owner's
+workspace. Project scopes are checked against the workspace's projects; an
+unknown project answers 404 `project not found`. Asset scopes are carried
+until the asset directory arrives in Slice 05.
 
-Who may invite whom, by the caller's role in that workspace:
+Who may invite whom, by the caller's role and scope:
 
 | Caller | May invite | Scope |
 | --- | --- | --- |
-| developer | client | workspace |
-| client | developer | workspace |
-| client | property_manager | workspace or property |
-| client | tenant | property only |
-| property_manager | tenant | property only |
+| workspace_admin (workspace owner) | developer, client, property_manager, tenant | developer → project; client → project or asset; property_manager/tenant → asset |
+| developer (project P) | client | project P |
+| client (project P) | developer | project P |
+| client (asset A) | property_manager, tenant | asset A |
+| property_manager (asset A) | tenant | asset A |
 | tenant | nobody | |
 
-A property-scoped membership only covers its own property.
+A workspace owner covers every scope in their workspace; a project or asset
+membership covers only that exact resource. Nobody can invite another
+`workspace_admin`; there is one owner-admin per personal workspace.
 
 | Status | Code | When |
 | --- | --- | --- |
 | 201 | | created; the response carries the raw `token` once |
 | 400 | `bad_request` | the role may not use that scope, or a field is invalid |
 | 401 | `unauthorized` | no session |
-| 403 | `forbidden` | the caller's role may not invite that role, or the caller is a tenant |
-| 404 | `not_found` | the caller is not a member of the workspace |
+| 403 | `forbidden` | the caller's role may not invite that role or scope |
+| 404 | `not_found` | the caller is not a member of the workspace, or the project/asset does not exist |
 | 409 | `conflict` | the invitee already holds that role there, or the same invitation is pending |
 
 ### List pending invitations
@@ -174,8 +187,10 @@ curl -H 'authorization: Bearer $DEV' \
   localhost:4000/api/v1/identity/workspaces/$WORKSPACE/invitations
 ```
 
-200 with an array of invitations (no tokens). 403 for a tenant, 404 for a
-non-member.
+200 with an array of pending invitations (no tokens). The workspace owner
+sees every pending invitation in the workspace; a scoped member sees the
+pending invitations for their exact project or asset scope. 403 for a
+member who may not invite, 404 for a non-member.
 
 ### Revoke an invitation
 
@@ -218,14 +233,20 @@ curl -i -X POST localhost:4000/api/v1/identity/invitations/accept \
 ## Projects
 
 Every path below is under `/projects` and needs a session. The caller's
-roles in the workspace decide the access:
+workspace ownership and scoped memberships decide access:
 
-| Caller | Reads | Project create/edit/status | Milestones, updates, media |
-| --- | --- | --- | --- |
-| developer | yes | yes, while the project is open | yes, while the project is open |
-| client | yes | yes, while the project is open | no: 403 `forbidden` |
-| property manager, tenant | no: 403 `forbidden` | no: 403 `forbidden` | no: 403 `forbidden` |
-| not a member | 404 | 404 | 404 |
+| Caller | List / read | Create project | Edit details / status | Milestones, updates, media |
+| --- | --- | --- | --- | --- |
+| workspace owner (`workspace_admin`, `owner_role` developer or client) | all projects in their workspace | yes | yes, while open | yes if `owner_role` is developer; no: 403 if client |
+| project developer (project scope) | invited project only | no: 403 | yes, while open | yes, while open |
+| project client (project scope) | invited project only | no: 403 | yes, while open | no: 403 |
+| asset-scoped roles | no: 403 | no: 403 | no: 403 | no: 403 |
+| member scoped to another project | 403 for the other project | 403 | 403 | 403 |
+| not a member | 404 `workspace not found` | 404 | 404 | 404 |
+
+A workspace owner operates as their `owner_role` on projects in their
+personal workspace. Invited users only reach the projects or assets named
+on their membership; `list_projects` filters to those projects.
 
 | Method | Path | Result |
 | --- | --- | --- |
@@ -244,16 +265,17 @@ roles in the workspace decide the access:
 | DELETE | `/media/{media_id}` | 204 |
 
 A body that does not parse is 400 for every caller. For a body that parses, a
-write is authorized before its fields are checked: a property manager or
-tenant gets 403 and a non-member gets 404, whatever the fields hold. A client
-gets 403 on milestone, update, and media writes before validation, but a
-project create or `PATCH` is authorized for a client and then validated. The
-feed's `limit` and `cursor` are checked after the caller's read access.
+write is authorized before its fields are checked: a caller outside the
+project scope gets 403 and a non-member gets 404, whatever the fields hold.
+A project client gets 403 on milestone, update, and media writes before
+validation, while project creation requires the workspace owner. The feed's
+`limit` and `cursor` are checked after the caller's read access.
 
 ### Shapes
 
 Money is a decimal string with two fraction digits, such as
-`"1250000.00"`, with an ISO 4217 `currency`. Dates are `YYYY-MM-DD`.
+`"1250000.00"`, with a supported two-decimal ISO 4217 `currency`:
+`NGN`, `USD`, `GBP`, `EUR`, `GHS`, `KES`, or `ZAR`. Dates are `YYYY-MM-DD`.
 Timestamps are RFC 3339.
 
 A project:
@@ -349,15 +371,16 @@ curl -i -X POST -H 'authorization: Bearer $DEV' \
        "start_date":"2026-01-15","target_completion_date":"2026-12-15"}'
 ```
 
-`description` and `location` are optional. The project starts in
-`planning`.
+`description` and `location` are optional. `currency` must be
+one of `NGN`, `USD`, `GBP`, `EUR`, `GHS`, `KES`, or `ZAR`. The project
+starts in `planning`, and its currency cannot change after creation.
 
 | Status | Code | When |
 | --- | --- | --- |
 | 201 | | created |
 | 400 | `bad_request` | a field is invalid; the message names the field |
 | 401 | `unauthorized` | no session |
-| 403 | `forbidden` | the caller is a client, a property manager, or a tenant |
+| 403 | `forbidden` | the caller is not the workspace owner |
 | 404 | `not_found` | the caller is not a member of the workspace |
 
 ### List the projects of a workspace
@@ -388,17 +411,18 @@ curl -i -X PATCH -H 'authorization: Bearer $DEV' \
 ```
 
 Send only the fields that change: `name`, `description`, `location`
-(`null` clears it), `planned_budget`, `currency`, `start_date`,
-`target_completion_date`, `status`. `planned_budget` and `currency` are
-independent: send one to change it and keep the other.
+(`null` clears it), `planned_budget`, `start_date`,
+`target_completion_date`, `status`. `currency` is immutable after creation;
+sending the current code is a no-op, and a different code answers 400
+`bad_request`.
 
 | Status | Code | When |
 | --- | --- | --- |
 | 200 | | changed |
-| 400 | `bad_request` | a field is invalid, or `target_completion_date` is before `start_date` after the change |
+| 400 | `bad_request` | a field is invalid, the currency differs from the project currency, or `target_completion_date` is before `start_date` after the change |
 | 403 | `forbidden` | the caller is not a developer |
 | 404 | `not_found` | no such project, or the caller is not a member |
-| 409 | `conflict` | the project is `completed` or `archived` and the request changes more than `status`; or the currency changes while a milestone carries a budget |
+| 409 | `conflict` | the project is `completed` or `archived` and the request changes more than `status` |
 
 ### Add a milestone
 
@@ -446,7 +470,7 @@ Send only the fields that change: `title`, `description`, `sequence_order`,
 | --- | --- | --- |
 | 200 | | changed |
 | 400 | `bad_request` | a field is invalid |
-| 403 | `forbidden` | the caller is not a developer |
+| 403 | `forbidden` | the caller is not a developer on that project |
 | 404 | `not_found` | no such project, the caller is not a member, or the milestone is in another project |
 | 409 | `conflict` | the project is `completed` or `archived` |
 
@@ -550,7 +574,7 @@ of the part's file name, without control characters.
 | 201 | | stored; the response has the attachment with its `download_url` |
 | 400 | `bad_request` | the type is not allowed, the bytes do not match the type, the file is empty, or the body is not one file part |
 | 401 | `unauthorized` | no session |
-| 403 | `forbidden` | the caller is not a developer |
+| 403 | `forbidden` | the caller is not a developer on that project |
 | 404 | `not_found` | no such project, the caller is not a member, or the update is in another project |
 | 409 | `conflict` | the project is `completed` or `archived` |
 | 413 | `payload_too_large` | the file is over 10 MiB |
@@ -590,8 +614,10 @@ curl -i -X DELETE -H 'authorization: Bearer $DEV' \
 ## Ledger
 
 Every path below is under `/ledger` and needs a session. A caller must hold
-`developer` or `client` in the transaction's workspace; a property manager
-or tenant gets 403, and a non-member gets 404 `workspace not found`.
+`developer` or `client` scoped to the transaction's project, or own the
+workspace with a developer/client `owner_role`. A member without the
+project scope gets 403, and a non-member gets 404 `workspace not found`.
+Ledger checks project scope, not workspace membership alone.
 
 The ledger is maker-checker: the creator of an entry never verifies or
 disputes it. The counterparty is the opposite role: a client-created entry is
@@ -714,8 +740,9 @@ curl -i -X POST -H 'authorization: Bearer $CLIENT' \
   -F 'proof=@receipt.png;type=image/png'
 ```
 
-`milestone_id` and `description` are optional. `milestone_id` must belong to
-the project. The proof content type must be `image/jpeg`, `image/png`,
+`milestone_id` and `description` are optional. `currency` must be one of
+`NGN`, `USD`, `GBP`, `EUR`, `GHS`, `KES`, or `ZAR`, and is checked against the
+project currency in the rollup. `milestone_id` must belong to the project. The proof content type must be `image/jpeg`, `image/png`,
 `image/webp`, or `application/pdf`; the bytes must carry its signature; the
 file must be 1 byte to 10 MiB. The stored name is the base name of the file
 name in the part.
@@ -1016,10 +1043,14 @@ DEV=$(curl -sX POST $API/register -H "$JSON" \
   -d "{\"email\":\"dev@example.com\",\"password\":\"$PW\",\"full_name\":\"Dev\",\"workspace_name\":\"Acme\",\"starting_role\":\"developer\"}")
 TOKEN=$(echo "$DEV" | grep -oE '"token":"[^"]+"' | head -1 | cut -d'"' -f4)
 WORKSPACE=$(echo "$DEV" | grep -oE '"workspace_id":"[^"]+"' | head -1 | cut -d'"' -f4)
+PROJECTS=localhost:4000/api/v1/projects
+PROJ=$(curl -sX POST -H "authorization: Bearer $TOKEN" $PROJECTS/workspaces/$WORKSPACE \
+  -H "$JSON" -d '{"name":"Lekki Villa","planned_budget":"1250000.00","currency":"NGN","start_date":"2026-01-15","target_completion_date":"2026-12-15"}')
+PROJECT=$(echo "$PROJ" | grep -oE '"id":"[^"]+"' | head -1 | cut -d'"' -f4)
 
-# 2. The developer invites a client and shares the link.
+# 2. The workspace owner invites a client to that project and shares the link.
 INVITE=$(curl -sX POST -H "authorization: Bearer $TOKEN" $API/workspaces/$WORKSPACE/invitations \
-  -H "$JSON" -d '{"email":"new@example.com","role":"client","scope_type":"workspace"}')
+  -H "$JSON" -d "{\"email\":\"new@example.com\",\"role\":\"client\",\"scope_type\":\"project\",\"scope_id\":\"$PROJECT\"}")
 CODE=$(echo "$INVITE" | grep -oE '"token":"[^"]+"' | cut -d'"' -f4)
 echo "http://localhost:4000/accept?token=$CODE"
 
@@ -1030,17 +1061,13 @@ CLIENT=$(curl -sX POST $API/invitations/accept -H "$JSON" \
 
 # 4. The developer lists, then revokes, a second invitation.
 SECOND=$(curl -sX POST -H "authorization: Bearer $TOKEN" $API/workspaces/$WORKSPACE/invitations \
-  -H "$JSON" -d '{"email":"another@example.com","role":"client","scope_type":"workspace"}')
+  -H "$JSON" -d "{\"email\":\"another@example.com\",\"role\":\"client\",\"scope_type\":\"project\",\"scope_id\":\"$PROJECT\"}")
 ID=$(echo "$SECOND" | grep -oE '"id":"[^"]+"' | head -1 | cut -d'"' -f4)
 curl -s -H "authorization: Bearer $TOKEN" $API/workspaces/$WORKSPACE/invitations
 curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "authorization: Bearer $TOKEN" \
   $API/workspaces/$WORKSPACE/invitations/$ID/revoke
 
-# 5. The developer opens a project, plans three milestones, and completes one.
-PROJECTS=localhost:4000/api/v1/projects
-PROJ=$(curl -sX POST -H "authorization: Bearer $TOKEN" $PROJECTS/workspaces/$WORKSPACE \
-  -H "$JSON" -d '{"name":"Lekki Villa","planned_budget":"1250000.00","currency":"NGN","start_date":"2026-01-15","target_completion_date":"2026-12-15"}')
-PROJECT=$(echo "$PROJ" | grep -oE '"id":"[^"]+"' | head -1 | cut -d'"' -f4)
+# 5. The workspace owner plans three milestones and completes one.
 FIRST=$(curl -sX POST -H "authorization: Bearer $TOKEN" $PROJECTS/$PROJECT/milestones \
   -H "$JSON" -d '{"title":"Foundation"}' | grep -oE '"id":"[^"]+"' | head -1 | cut -d'"' -f4)
 curl -sX POST -H "authorization: Bearer $TOKEN" $PROJECTS/$PROJECT/milestones -H "$JSON" -d '{"title":"Framing"}' > /dev/null

@@ -82,6 +82,13 @@ pub trait PasswordHasher: Send + Sync {
     async fn verify_password(&self, hash: &str, password: &str) -> Result<bool, AppError>;
 }
 
+/// Resolves a resource scope for an invitation. The composition root
+/// implements this over the projects and assets modules.
+#[async_trait]
+pub trait ScopeDirectoryPort: Send + Sync {
+    async fn scope_exists(&self, workspace: WorkspaceId, scope: Scope) -> Result<bool, AppError>;
+}
+
 pub trait TokenGenerator: Send + Sync {
     fn generate(&self) -> String;
     fn hash(&self, token: &str) -> String;

@@ -129,7 +129,7 @@ identity() {
     echo "ok   POST /api/v1/identity/login (wrong password) -> 401"
   fi
 
-  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"$other_email\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
+  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"$other_email\",\"role\":\"client\",\"scope_type\":\"asset\",\"scope_id\":\"11111111-2222-4333-8444-555555555555\"}")
   code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
   invite_token=$(json_field "$body" token); invitation=$(json_field "$body" id)
   if [ "$code" != "201" ] || [ -z "$invite_token" ] || [[ "$body" == *token_hash* ]]; then
@@ -144,11 +144,11 @@ identity() {
     echo "ok   a tenant at workspace scope -> 400"
   fi
 
-  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"t-$stamp@example.com\",\"role\":\"tenant\",\"scope_type\":\"property\",\"scope_id\":\"11111111-2222-4333-8444-555555555555\"}")
+  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"admin-$stamp@example.com\",\"role\":\"workspace_admin\",\"scope_type\":\"workspace\"}")
   if [ "$(tail -1 <<<"$out")" != "403" ]; then
-    echo "FAIL a developer may not invite a tenant: $out"; failures=$((failures + 1))
+    echo "FAIL a workspace owner may not invite another admin: $out"; failures=$((failures + 1))
   else
-    echo "ok   a developer invites a tenant -> 403"
+    echo "ok   a workspace owner invites another admin -> 403"
   fi
 
   out=$(curl -sS -X POST "$api/register" -H 'content-type: application/json' \
@@ -179,7 +179,7 @@ identity() {
     echo "ok   GET /workspaces/$workspace/invitations -> 200"
   fi
 
-  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"z-$stamp@example.com\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
+  out=$(authed POST "$api/workspaces/$workspace/invitations" "$token" "{\"email\":\"z-$stamp@example.com\",\"role\":\"client\",\"scope_type\":\"asset\",\"scope_id\":\"11111111-2222-4333-8444-555555555555\"}")
   invitation=$(json_field "$(head -n -1 <<<"$out")" id)
   out=$(authed POST "$api/workspaces/$workspace/invitations/$invitation/revoke" "$token")
   out=$(authed POST "$api/workspaces/$workspace/invitations/$invitation/revoke" "$token")
@@ -199,6 +199,98 @@ identity() {
 }
 
 identity
+client_owner() {
+  local stamp="$(date +%s%N)" password='correct horse battery staple'
+  local email="e2e-owner-$stamp@example.com" dev_email="e2e-owner-dev-$stamp@example.com"
+  local papi="$base/api/v1/projects" lapi="$base/api/v1/ledger" idapi="$base/api/v1/identity"
+  local out code body token workspace project second project_token dev_token
+  local missing="22222222-3333-4444-8555-666666666666"
+
+  out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$email\",\"password\":\"$password\",\"full_name\":\"E2E Client Owner\",\"workspace_name\":\"Owner Homes\",\"starting_role\":\"client\"}" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  token=$(json_field "$body" token)
+  workspace=$(json_field "$(grep -oE '"memberships":\[.*' <<<"$body" | head -1)" workspace_id)
+  if [ "$code" != "201" ] || [ -z "$token" ] || [ -z "$workspace" ] || [[ "$body" != *'"role":"workspace_admin"'* || "$body" != *'"workspace_owner_role":"client"'* ]]; then
+    echo "FAIL client owner register ($code): $body"; failures=$((failures + 1)); return
+  fi
+  echo "ok   client owner registers as workspace_admin with client operating role"
+
+  out=$(authed POST "$papi/workspaces/$workspace" "$token" '{"name":"Owner Villa","planned_budget":"800000.00","currency":"NGN","start_date":"2026-04-01","target_completion_date":"2027-03-31"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); project=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$project" ]; then
+    echo "FAIL client owner creates project ($code): $body"; failures=$((failures + 1)); return
+  fi
+  echo "ok   client owner creates a project in their personal workspace -> 201"
+
+  out=$(authed POST "$papi/workspaces/$workspace" "$token" '{"name":"Bad Currency","planned_budget":"100.00","currency":"ABC","start_date":"2026-04-01","target_completion_date":"2027-03-31"}')
+  if [ "$(tail -1 <<<"$out")" != "400" ] || [[ "$(head -n -1 <<<"$out")" != *'currency must be one of NGN, USD, GBP, EUR, GHS, KES, ZAR'* ]]; then
+    echo "FAIL unsupported currency create: $out"; failures=$((failures + 1))
+  else
+    echo "ok   an unsupported project currency -> 400"
+  fi
+  out=$(authed PATCH "$papi/$project" "$token" '{"currency":"USD"}')
+  if [ "$(tail -1 <<<"$out")" != "400" ] || [[ "$(head -n -1 <<<"$out")" != *'"code":"bad_request"'* || "$(head -n -1 <<<"$out")" != *'currency cannot be changed after the project is created'* ]]; then
+    echo "FAIL immutable project currency: $out"; failures=$((failures + 1))
+  else
+    echo "ok   changing a project currency after creation -> 400 bad_request"
+  fi
+  out=$(authed PATCH "$papi/$project" "$token" '{"planned_budget":"850000.00","status":"in_progress"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  [[ "$code" == "200" && "$body" == *'"planned_budget":"850000.00"'* ]] && echo "ok   client owner edits the project -> 200" \
+    || { echo "FAIL client owner edits project ($code): $body"; failures=$((failures + 1)); }
+  out=$(authed POST "$papi/$project/milestones" "$token" '{"title":"Foundation"}')
+  [[ "$(tail -1 <<<"$out")" == "403" ]] && echo "ok   client owner cannot add milestones -> 403" \
+    || { echo "FAIL client owner milestone: $out"; failures=$((failures + 1)); }
+
+  out=$(authed POST "$papi/workspaces/$workspace" "$token" '{"name":"Second Plot","planned_budget":"500000.00","currency":"USD","start_date":"2026-04-01","target_completion_date":"2027-03-31"}')
+  body=$(head -n -1 <<<"$out"); second=$(json_field "$body" id)
+  if [ -z "$second" ]; then
+    echo "FAIL client owner second project: $out"; failures=$((failures + 1)); return
+  fi
+
+  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"$dev_email\",\"role\":\"developer\",\"scope_type\":\"project\",\"scope_id\":\"$project\"}")
+  project_token=$(json_field "$(head -n -1 <<<"$out")" token)
+  if [ -z "$project_token" ]; then
+    echo "FAIL invite developer to project: $out"; failures=$((failures + 1)); return
+  fi
+  out=$(curl -sS -X POST "$idapi/invitations/accept" -H 'content-type: application/json' \
+    -d "{\"token\":\"$project_token\",\"password\":\"$password\",\"full_name\":\"E2E Project Dev\"}" -w '\n%{http_code}')
+  dev_token=$(json_field "$(head -n -1 <<<"$out")" token)
+  if [ -z "$dev_token" ]; then
+    echo "FAIL developer accepts project invite: $out"; failures=$((failures + 1)); return
+  fi
+  echo "ok   developer accepts a project-scoped invitation"
+
+  out=$(authed GET "$papi/workspaces/$workspace" "$dev_token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  local listed; listed=$(grep -oE '"id":"[0-9a-f-]{36}"' <<<"$body" | wc -l)
+  if [ "$code" != "200" ] || [ "$listed" -ne 1 ] || [[ "$body" == *'"name":"Second Plot"'* ]]; then
+    echo "FAIL scoped project list ($code): $body"; failures=$((failures + 1))
+  else
+    echo "ok   invited developer lists only the invited project"
+  fi
+  out=$(authed GET "$papi/$second" "$dev_token")
+  [[ "$(tail -1 <<<"$out")" == "403" ]] && echo "ok   invited developer cannot read another project -> 403" \
+    || { echo "FAIL cross-project read: $out"; failures=$((failures + 1)); }
+
+  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"missing-$stamp@example.com\",\"role\":\"developer\",\"scope_type\":\"project\",\"scope_id\":\"$missing\"}")
+  [[ "$(tail -1 <<<"$out")" == "404" && "$(head -n -1 <<<"$out")" == *'project not found'* ]] \
+    && echo "ok   inviting to a missing project -> 404" \
+    || { echo "FAIL invite to missing project: $out"; failures=$((failures + 1)); }
+
+  out=$(authed POST "$lapi/projects/$project/transactions" "$token" '{"amount":"100000.00","currency":"NGN","direction":"payment_in","payment_reference":"OWNER-REF-1","paid_at":"2026-04-02"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); local tx; tx=$(json_field "$body" id)
+  if [ "$code" != "201" ] || [ -z "$tx" ] || [[ "$body" != *'"created_by_role":"client"'* ]]; then
+    echo "FAIL client owner logs payment ($code): $body"; failures=$((failures + 1)); return
+  fi
+  out=$(authed POST "$lapi/transactions/$tx/verify" "$dev_token")
+  [[ "$(tail -1 <<<"$out")" == "200" ]] && echo "ok   client owner logs and project developer verifies payment" \
+    || { echo "FAIL project developer verify: $out"; failures=$((failures + 1)); }
+  out=$(authed GET "$lapi/projects/$project/summary" "$token"); body=$(head -n -1 <<<"$out")
+  [[ "$body" == *'"verified_paid":"100000.00"'* ]] && echo "ok   project ledger summary shows the verified payment" \
+    || { echo "FAIL owner ledger summary: $body"; failures=$((failures + 1)); }
+}
+
 projects() {
   local stamp="$(date +%s%N)" password='correct horse battery staple'
   local email="e2e-proj-$stamp@example.com" client_email="e2e-client-$stamp@example.com"
@@ -311,7 +403,7 @@ projects() {
   fi
   rm -f "$photo" "$photo.downloaded" "$big"
 
-  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"$client_email\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
+  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"$client_email\",\"role\":\"client\",\"scope_type\":\"project\",\"scope_id\":\"$project\"}")
   local invite_token; invite_token=$(json_field "$(head -n -1 <<<"$out")" token)
   out=$(curl -sS -X POST "$idapi/invitations/accept" -H 'content-type: application/json' \
     -d "{\"token\":\"$invite_token\",\"password\":\"$password\",\"full_name\":\"E2E Client\"}" -w '\n%{http_code}')
@@ -340,31 +432,21 @@ projects() {
   [[ "$download" == "200" ]] && echo "ok   the client downloads the photo -> 200" \
     || { echo "FAIL the client downloads the photo: $download"; failures=$((failures + 1)); }
 
-  out=$(authed POST "$api/workspaces/$workspace" "$client_token" '{"name":"Client Plot","description":"Owner land","planned_budget":"900000.00","currency":"NGN","start_date":"2026-03-01","target_completion_date":"2027-01-31"}')
-  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); client_project=$(json_field "$body" id)
-  if [ "$code" != "201" ] || [ -z "$client_project" ] || [[ "$body" != *'"name":"Client Plot"'* || "$body" != *'"planned_budget":"900000.00"'* ]]; then
-    echo "FAIL client creates project ($code): $body"; failures=$((failures + 1)); return
-  fi
-  echo "ok   client creates a project -> 201"
-  out=$(authed PATCH "$api/$client_project" "$client_token" '{"name":"Client Plot Renamed","planned_budget":"950000.00","target_completion_date":"2027-02-28"}')
+  out=$(authed POST "$api/workspaces/$workspace" "$client_token" '{"name":"Client Plot","planned_budget":"900000.00","currency":"NGN","start_date":"2026-03-01","target_completion_date":"2027-01-31"}')
+  [[ "$(tail -1 <<<"$out")" == "403" ]] \
+    && echo "ok   an invited project client cannot create another project -> 403" \
+    || { echo "FAIL invited client created a project: $out"; failures=$((failures + 1)); }
+  out=$(authed PATCH "$api/$project" "$client_token" '{"planned_budget":"950000.00","target_completion_date":"2027-02-28"}')
   code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  if [ "$code" != "200" ] || [[ "$body" != *'"name":"Client Plot Renamed"'* || "$body" != *'"planned_budget":"950000.00"'* || "$body" != *'"target_completion_date":"2027-02-28"'* ]]; then
+  if [ "$code" != "200" ] || [[ "$body" != *'"planned_budget":"950000.00"'* || "$body" != *'"target_completion_date":"2027-02-28"'* ]]; then
     echo "FAIL client edits project ($code): $body"; failures=$((failures + 1))
   else
-    echo "ok   client edits budget and target dates -> 200"
+    echo "ok   project client edits budget and target dates -> 200"
   fi
-  out=$(authed PATCH "$api/$client_project" "$client_token" '{"name":""}')
+  out=$(authed PATCH "$api/$project" "$client_token" '{"name":""}')
   [[ "$(tail -1 <<<"$out")" == "400" && "$(head -n -1 <<<"$out")" == *'"code":"bad_request"'* ]] \
     && echo "ok   a bad client project edit -> 400 after authorization" \
     || { echo "FAIL bad client project edit: $out"; failures=$((failures + 1)); }
-  out=$(authed PATCH "$api/$client_project" "$client_token" '{"status":"completed"}')
-  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  [[ "$code" == "200" && "$body" == *'"status":"completed"'* ]] && echo "ok   client marks the project completed -> 200" \
-    || { echo "FAIL client completes project ($code): $body"; failures=$((failures + 1)); }
-  out=$(authed PATCH "$api/$client_project" "$client_token" '{"status":"archived"}')
-  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
-  [[ "$code" == "200" && "$body" == *'"status":"archived"'* ]] && echo "ok   client archives the project -> 200" \
-    || { echo "FAIL client archives project ($code): $body"; failures=$((failures + 1)); }
 
   local together; together=$(mktemp --suffix=.png)
   echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$together"
@@ -415,6 +497,15 @@ ROUTES
     echo "FAIL $refused reporting write(s) by the client were not refused"; failures=$((failures + 1))
   fi
 
+  out=$(authed PATCH "$api/$project" "$client_token" '{"status":"completed"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  [[ "$code" == "200" && "$body" == *'"status":"completed"'* ]] && echo "ok   project client marks the project completed -> 200" \
+    || { echo "FAIL client completes project ($code): $body"; failures=$((failures + 1)); }
+  out=$(authed PATCH "$api/$project" "$client_token" '{"status":"archived"}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  [[ "$code" == "200" && "$body" == *'"status":"archived"'* ]] && echo "ok   project client archives the project -> 200" \
+    || { echo "FAIL client archives project ($code): $body"; failures=$((failures + 1)); }
+
   out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
     -d "{\"email\":\"$other_email\",\"password\":\"$password\",\"full_name\":\"E2E Other\",\"workspace_name\":\"Other Homes\",\"starting_role\":\"developer\"}")
   local other_token; other_token=$(json_field "$out" token)
@@ -450,7 +541,7 @@ ledger() {
     echo "FAIL ledger project setup: $project $milestone"; failures=$((failures + 1)); return
   fi
 
-  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"$client_email\",\"role\":\"client\",\"scope_type\":\"workspace\"}")
+  out=$(authed POST "$idapi/workspaces/$workspace/invitations" "$token" "{\"email\":\"$client_email\",\"role\":\"client\",\"scope_type\":\"project\",\"scope_id\":\"$project\"}")
   local invite_token; invite_token=$(json_field "$(head -n -1 <<<"$out")" token)
   out=$(curl -sS -X POST "$idapi/invitations/accept" -H 'content-type: application/json' \
     -d "{\"token\":\"$invite_token\",\"password\":\"$password\",\"full_name\":\"E2E Ledger Client\"}" -w '\n%{http_code}')
@@ -592,6 +683,7 @@ ledger() {
   rm -f "$photo" "$photo.downloaded"
 }
 
+client_owner
 projects
 ledger
 

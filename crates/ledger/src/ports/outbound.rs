@@ -32,9 +32,23 @@ pub struct LedgerBucket {
     pub count: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectAccess {
+    pub admin: bool,
+    pub roles: Vec<Role>,
+}
+
 #[async_trait]
 pub trait WorkspaceAccessPort: Send + Sync {
-    async fn roles_in(&self, workspace: WorkspaceId, user: UserId) -> Result<Vec<Role>, AppError>;
+    /// None when the caller has no membership in the workspace; Some holds
+    /// the roles covering this project (a workspace owner carries their
+    /// operating role).
+    async fn project_access(
+        &self,
+        workspace: WorkspaceId,
+        project: ProjectId,
+        user: UserId,
+    ) -> Result<Option<ProjectAccess>, AppError>;
     /// A readable name for a user, when the access bridge knows one.
     async fn name_of(&self, _user: UserId) -> Result<Option<String>, AppError> {
         Ok(None)

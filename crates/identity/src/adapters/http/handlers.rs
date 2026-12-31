@@ -19,7 +19,10 @@ type Identity = Arc<dyn IdentityUseCases>;
 
 fn parse_role(text: &str, field: &str) -> Result<Role, AppError> {
     text.parse().map_err(|_| {
-        AppError::validation(field, "one of developer, client, property_manager, tenant")
+        AppError::validation(
+            field,
+            "one of workspace_admin, developer, client, property_manager, tenant",
+        )
     })
 }
 

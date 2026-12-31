@@ -26,13 +26,27 @@ shell: the top bar, then one page.
 | `/login`   | Sign in                   | `Login.svelte`         | always                   |
 | `/accept`  | Accept an invitation      | `AcceptInvite.svelte`  | `?token=` in the link    |
 | `/account` | Profile, theme, workspaces | `Account.svelte`      | signed in                |
-| `/workspaces/{id}/projects` | The projects of a workspace | `Projects.svelte` | a developer or a client of the workspace |
-| `/projects/{id}` | One project: overview, milestones, site feed, ledger | `Project.svelte` | a developer or a client of its workspace |
+| `/workspaces/{id}/projects` | The projects of a workspace | `Projects.svelte` | the workspace owner or a project-scoped member |
+| `/projects/{id}` | One project: overview, milestones, site feed, ledger | `Project.svelte` | the workspace owner or a project-scoped member |
 
-On a project page both developers and clients see **Edit details** and the
-status form. Only a developer sees **Add milestone**, milestone edit/move
-controls, the site update form, and attachment delete controls; the ledger
-controls stay available to both roles.
+Sign-up creates a personal workspace where the creator is the
+`workspace_admin`; their chosen developer/client preference becomes the
+workspace `owner_role`. The owner sees **New project**; invitations are
+created from the project page, scoped to that project. There is no
+workspace-level invite form on Home. An invited project developer or client
+sees only their invited projects and no **New project** button.
+
+The new-project form uses a currency select (NGN default, then USD, GBP,
+EUR, GHS, KES, ZAR). Currency is read-only on the project edit form.
+
+On a project page the owner and project developer/client see **Edit
+details** and the status form. The project overview has **Invite to this
+project** with pending invitations, a role selector, and a share link; an
+owner can invite a developer or client, a developer can invite the client
+counterpart, and a client can invite the developer counterpart. Only a developer (including a developer
+owner) sees **Add milestone**, milestone edit/move controls, the site update
+form, and attachment delete controls; the ledger controls stay available to
+both developer and client roles.
 
 Every other path shows the home page. The server serves the entry page for
 every path that is not an asset, so a deep link works after a reload. A
@@ -107,8 +121,8 @@ component.
 | `--brass-wash` | `#f6efd9`                   | `#3a3119`                  | the "on hold" badge               |
 
 `--patina` is the only accent. A view has one primary button.
-- On the project page a client sees no form and no button that changes
-  anything. The server answers 403 to a write; the page does not offer one.
+- On the project page a client sees no milestone or site-feed form. The
+  server answers 403 to a reporting write; the page does not offer one.
 
 ### Type
 

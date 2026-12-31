@@ -1,5 +1,9 @@
 # Checkpoint 02: Projects, milestones, and site updates
 
+> Access is superseded in part by [MVP: Scoped access](mvp-scoped-access.md):
+> only the workspace owner creates projects, and invited users are scoped to
+> their project.
+
 Date: 2026-12-26.
 Branch: `feat/slice-02-projects`, from `main` at `2f38b9f`.
 Spec: the Slice 02 handoff (projects, milestones, progress updates with

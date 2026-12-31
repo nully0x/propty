@@ -12,25 +12,24 @@ use uuid::Uuid;
 use crate::domain::*;
 use crate::ports::*;
 
-/// What a caller may do with projects in a workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
-    Developer,
-    Client,
+fn require_project_access(access: &ProjectAccess) -> Result<(), AppError> {
+    if access.admin
+        || access
+            .roles
+            .iter()
+            .any(|role| matches!(role, Role::Developer | Role::Client))
+    {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
 }
 
-impl Access {
-    fn manage_project(self) -> Result<(), AppError> {
-        match self {
-            Access::Developer | Access::Client => Ok(()),
-        }
-    }
-
-    fn report(self) -> Result<(), AppError> {
-        match self {
-            Access::Developer => Ok(()),
-            Access::Client => Err(AppError::Forbidden),
-        }
+fn require_report_access(access: &ProjectAccess) -> Result<(), AppError> {
+    if access.roles.contains(&Role::Developer) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
     }
 }
 
@@ -53,40 +52,20 @@ impl ProjectsService {
         }
     }
 
-    /// The caller's access to the workspace. Developers and clients manage
-    /// projects and read the workspace; only developers report milestones,
-    /// updates and media. Other members get 403; a non-member gets a 404
-    /// that hides the workspace.
-    async fn access(
+    async fn project_access_of(
         access: &dyn WorkspaceAccessPort,
-        workspace: WorkspaceId,
-        caller: UserId,
-    ) -> Result<Access, AppError> {
-        let roles = access.roles_in(workspace, caller).await?;
-        if roles.contains(&Role::Developer) {
-            return Ok(Access::Developer);
-        }
-        if roles.contains(&Role::Client) {
-            return Ok(Access::Client);
-        }
-        if roles.is_empty() {
-            return Err(AppError::NotFound("workspace".into()));
-        }
-        Err(AppError::Forbidden)
-    }
-
-    /// The project, then the caller's access to its workspace.
-    async fn project_access(
         tx: &mut dyn Transaction,
-        access: &dyn WorkspaceAccessPort,
         caller: UserId,
         project: ProjectId,
-    ) -> Result<(Project, Access), AppError> {
+    ) -> Result<(Project, ProjectAccess), AppError> {
         let project = tx
             .find_project(project)
             .await?
             .ok_or_else(|| AppError::NotFound("project".into()))?;
-        let access = ProjectsService::access(access, project.workspace_id, caller).await?;
+        let access = access
+            .project_access(project.workspace_id, project.id, caller)
+            .await?
+            .ok_or_else(|| AppError::NotFound("workspace".into()))?;
         Ok((project, access))
     }
 
@@ -162,14 +141,17 @@ impl ProjectsUseCases for ProjectsService {
         request: CreateProject,
     ) -> Result<Project, AppError> {
         let mut tx = self.transactor.begin().await?;
-        ProjectsService::access(self.access.as_ref(), workspace, caller)
-            .await?
-            .manage_project()?;
+        match self.access.workspace_access(workspace, caller).await? {
+            None => return Err(AppError::NotFound("workspace".into())),
+            Some(WorkspaceAccess::Admin) => {}
+            Some(WorkspaceAccess::Scoped { .. }) => return Err(AppError::Forbidden),
+        }
         let name = validate_project_name(&request.name)?;
         let description = validate_project_description(&request.description)?;
         let location = validate_location(request.location.as_deref())?;
         check_dates(request.start_date, request.target_completion_date)?;
         check_budget(&request.planned_budget)?;
+        check_currency(&request.planned_budget.currency)?;
 
         let now = Utc::now();
         let project = Project {
@@ -197,8 +179,27 @@ impl ProjectsUseCases for ProjectsService {
         workspace: WorkspaceId,
     ) -> Result<Vec<ProjectSummary>, AppError> {
         let mut tx = self.transactor.begin().await?;
-        ProjectsService::access(self.access.as_ref(), workspace, caller).await?;
+        let access = self
+            .access
+            .workspace_access(workspace, caller)
+            .await?
+            .ok_or_else(|| AppError::NotFound("workspace".into()))?;
         let projects = tx.list_workspace_projects(workspace).await?;
+        let projects = match access {
+            WorkspaceAccess::Admin => projects,
+            WorkspaceAccess::Scoped { roles, project_ids } => {
+                if !roles
+                    .iter()
+                    .any(|role| matches!(role, Role::Developer | Role::Client))
+                {
+                    return Err(AppError::Forbidden);
+                }
+                projects
+                    .into_iter()
+                    .filter(|project| project_ids.contains(&project.id))
+                    .collect()
+            }
+        };
         let ids: Vec<ProjectId> = projects.iter().map(|project| project.id).collect();
         let counts = tx.project_milestone_counts(&ids).await?;
         let summaries = projects
@@ -226,9 +227,10 @@ impl ProjectsUseCases for ProjectsService {
         project: ProjectId,
     ) -> Result<ProjectSummary, AppError> {
         let mut tx = self.transactor.begin().await?;
-        let (project, _) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+        let (project, access) =
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
+        require_project_access(&access)?;
         let summary = ProjectsService::summary(&mut *tx, project).await?;
         tx.commit().await?;
         Ok(summary)
@@ -242,9 +244,9 @@ impl ProjectsUseCases for ProjectsService {
     ) -> Result<ProjectSummary, AppError> {
         let mut tx = self.transactor.begin().await?;
         let (project, access) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
-        access.manage_project()?;
+        require_project_access(&access)?;
         let name = request
             .name
             .as_deref()
@@ -265,12 +267,19 @@ impl ProjectsUseCases for ProjectsService {
                 project.planned_budget.currency.clone(),
             ))?;
         }
+        if let Some(currency) = &request.currency {
+            check_currency(currency)?;
+            if *currency != project.planned_budget.currency {
+                return Err(AppError::Validation(
+                    "currency cannot be changed after the project is created".into(),
+                ));
+            }
+        }
 
         let touches_content = name.is_some()
             || description.is_some()
             || location.is_some()
             || request.planned_budget.is_some()
-            || request.currency.is_some()
             || request.start_date.is_some()
             || request.target_completion_date.is_some();
         if touches_content {
@@ -290,9 +299,6 @@ impl ProjectsUseCases for ProjectsService {
         if let Some(minor_units) = request.planned_budget {
             next.planned_budget.minor_units = minor_units;
         }
-        if let Some(currency) = request.currency {
-            next.planned_budget.currency = currency;
-        }
         if let Some(start_date) = request.start_date {
             next.start_date = start_date;
         }
@@ -303,19 +309,6 @@ impl ProjectsUseCases for ProjectsService {
             next.status = status;
         }
         check_dates(next.start_date, next.target_completion_date)?;
-
-        if next.planned_budget.currency != project.planned_budget.currency {
-            let milestones = tx.list_project_milestones(project.id).await?;
-            if milestones
-                .iter()
-                .any(|milestone| milestone.allocated_budget.is_some())
-            {
-                return Err(AppError::Conflict(format!(
-                    "milestones carry a budget in {}",
-                    project.planned_budget.currency.as_str()
-                )));
-            }
-        }
 
         next.updated_at = Utc::now();
         tx.update_project(&next).await?;
@@ -332,9 +325,9 @@ impl ProjectsUseCases for ProjectsService {
     ) -> Result<Milestone, AppError> {
         let mut tx = self.transactor.begin().await?;
         let (project, access) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
-        access.report()?;
+        require_report_access(&access)?;
         let title = validate_milestone_title(&request.title)?;
         let description = validate_milestone_description(&request.description)?;
         if let Some(order) = request.sequence_order {
@@ -378,7 +371,10 @@ impl ProjectsUseCases for ProjectsService {
         project: ProjectId,
     ) -> Result<Vec<Milestone>, AppError> {
         let mut tx = self.transactor.begin().await?;
-        ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project).await?;
+        let (_, access) =
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
+                .await?;
+        require_project_access(&access)?;
         let milestones = tx.list_project_milestones(project).await?;
         tx.commit().await?;
         Ok(milestones)
@@ -393,9 +389,9 @@ impl ProjectsUseCases for ProjectsService {
     ) -> Result<Milestone, AppError> {
         let mut tx = self.transactor.begin().await?;
         let (project, access) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
-        access.report()?;
+        require_report_access(&access)?;
         let title = request
             .title
             .as_deref()
@@ -452,9 +448,9 @@ impl ProjectsUseCases for ProjectsService {
     ) -> Result<UpdateWithMedia, AppError> {
         let mut tx = self.transactor.begin().await?;
         let (project, access) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
-        access.report()?;
+        require_report_access(&access)?;
         let title = validate_update_title(&request.title)?;
         let body = validate_body(&request.body)?;
         let now = Utc::now();
@@ -506,9 +502,10 @@ impl ProjectsUseCases for ProjectsService {
         cursor: Option<String>,
     ) -> Result<UpdatePage, AppError> {
         let mut tx = self.transactor.begin().await?;
-        let (project, _) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+        let (project, access) =
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
+        require_project_access(&access)?;
         if let Some(milestone) = milestone {
             ProjectsService::milestone_of(&mut *tx, project.id, milestone).await?;
         }
@@ -553,9 +550,9 @@ impl ProjectsUseCases for ProjectsService {
     ) -> Result<Vec<Milestone>, AppError> {
         let mut tx = self.transactor.begin().await?;
         let (project, access) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
-        access.report()?;
+        require_report_access(&access)?;
         check_open(project.status)?;
         let milestones = tx.list_project_milestones(project.id).await?;
         check_complete_order(&milestones, &order)?;
@@ -574,9 +571,9 @@ impl ProjectsUseCases for ProjectsService {
     ) -> Result<MediaAttachment, AppError> {
         let mut tx = self.transactor.begin().await?;
         let (project, access) =
-            ProjectsService::project_access(&mut *tx, self.access.as_ref(), caller, project)
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project)
                 .await?;
-        access.report()?;
+        require_report_access(&access)?;
         let file = validated_upload(file)?;
         check_open(project.status)?;
         ProjectsService::update_of(&mut *tx, project.id, update).await?;
@@ -606,7 +603,10 @@ impl ProjectsUseCases for ProjectsService {
     ) -> Result<MediaDownload, AppError> {
         let mut tx = self.transactor.begin().await?;
         let (attachment, project) = ProjectsService::attachment_project(&mut *tx, media).await?;
-        ProjectsService::access(self.access.as_ref(), project.workspace_id, caller).await?;
+        let (_, access) =
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project.id)
+                .await?;
+        require_project_access(&access)?;
         let Some(bytes) = self.storage.get(&attachment.storage_key).await? else {
             return Err(AppError::Internal(anyhow!(
                 "attachment {} has no file at {}",
@@ -621,9 +621,10 @@ impl ProjectsUseCases for ProjectsService {
     async fn delete_media(&self, caller: UserId, media: MediaAttachmentId) -> Result<(), AppError> {
         let mut tx = self.transactor.begin().await?;
         let (attachment, project) = ProjectsService::attachment_project(&mut *tx, media).await?;
-        ProjectsService::access(self.access.as_ref(), project.workspace_id, caller)
-            .await?
-            .report()?;
+        let (_, access) =
+            ProjectsService::project_access_of(self.access.as_ref(), &mut *tx, caller, project.id)
+                .await?;
+        require_report_access(&access)?;
         check_open(project.status)?;
         tx.delete_attachment(attachment.id).await?;
         tx.commit().await?;
@@ -776,18 +777,62 @@ mod tests {
 
     #[async_trait]
     impl WorkspaceAccessPort for TestAccess {
-        async fn roles_in(
+        async fn workspace_access(
             &self,
             workspace: WorkspaceId,
             user: UserId,
-        ) -> Result<Vec<Role>, AppError> {
-            Ok(self
+        ) -> Result<Option<WorkspaceAccess>, AppError> {
+            let roles = self
                 .0
                 .lock()
                 .unwrap()
                 .get(&(workspace, user))
                 .cloned()
-                .unwrap_or_default())
+                .unwrap_or_default();
+            if roles.is_empty() {
+                return Ok(None);
+            }
+            if roles.contains(&Role::WorkspaceAdmin) {
+                return Ok(Some(WorkspaceAccess::Admin));
+            }
+            Ok(Some(WorkspaceAccess::Scoped {
+                roles,
+                project_ids: Vec::new(),
+            }))
+        }
+
+        async fn project_access(
+            &self,
+            workspace: WorkspaceId,
+            _project: ProjectId,
+            user: UserId,
+        ) -> Result<Option<ProjectAccess>, AppError> {
+            let roles = self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(workspace, user))
+                .cloned()
+                .unwrap_or_default();
+            if roles.is_empty() {
+                return Ok(None);
+            }
+            if roles.contains(&Role::WorkspaceAdmin) {
+                let owner_role =
+                    if roles.contains(&Role::Client) && !roles.contains(&Role::Developer) {
+                        Role::Client
+                    } else {
+                        Role::Developer
+                    };
+                return Ok(Some(ProjectAccess {
+                    admin: true,
+                    roles: vec![owner_role],
+                }));
+            }
+            Ok(Some(ProjectAccess {
+                admin: false,
+                roles,
+            }))
         }
     }
 
@@ -806,7 +851,7 @@ mod tests {
         let access = TestAccess::default();
         let workspace = WorkspaceId(Uuid::new_v4());
         let developer = UserId(Uuid::new_v4());
-        access.grant(workspace, developer, Role::Developer);
+        access.grant(workspace, developer, Role::WorkspaceAdmin);
         let service = ProjectsService::new(
             Arc::new(store.clone()),
             Arc::new(access.clone()),
@@ -1083,6 +1128,9 @@ mod tests {
     async fn a_client_creates_edits_and_closes_a_project_but_does_not_report() {
         let world = world();
         let client = member(&world, Role::Client);
+        world
+            .access
+            .grant(world.workspace, client, Role::WorkspaceAdmin);
         let s = &world.service;
         let project = s
             .create_project(client, world.workspace, create_project())
@@ -1188,8 +1236,12 @@ mod tests {
             delete_media: verdict,
         };
         let reads = "ok";
+        let developer = Expected {
+            create_project: "forbidden",
+            ..all("ok")
+        };
         let client = Expected {
-            create_project: "ok",
+            create_project: "forbidden",
             list_projects: reads,
             get_project: reads,
             update_project: "ok",
@@ -1205,8 +1257,9 @@ mod tests {
         };
 
         let cases = [
-            (Role::Developer, all("ok"), "a developer"),
-            (Role::Client, client, "a client"),
+            (Role::WorkspaceAdmin, all("ok"), "a workspace owner"),
+            (Role::Developer, developer, "a project developer"),
+            (Role::Client, client, "a project client"),
             (
                 Role::PropertyManager,
                 all("forbidden"),
@@ -1398,6 +1451,9 @@ mod tests {
             .await
             .expect("a file to try to delete");
         let client = member(&world, Role::Client);
+        world
+            .access
+            .grant(world.workspace, client, Role::WorkspaceAdmin);
         let s = &world.service;
 
         let mut bad_project = create_project();
@@ -1523,16 +1579,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_who_is_also_a_developer_writes() {
+    async fn a_client_owner_creates_a_project_with_the_client_operating_role() {
         let world = world();
         let both = UserId(Uuid::new_v4());
+        world
+            .access
+            .grant(world.workspace, both, Role::WorkspaceAdmin);
         world.access.grant(world.workspace, both, Role::Client);
-        world.access.grant(world.workspace, both, Role::Developer);
         let project = world
             .service
             .create_project(both, world.workspace, create_project())
             .await
-            .expect("one developer role is enough");
+            .expect("the workspace owner creates a project");
         assert_eq!(project.created_by, both);
     }
 
@@ -1848,67 +1906,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_project_currency_changes_only_while_no_milestone_carries_a_budget() {
+    async fn the_project_currency_is_immutable_and_supported_only() {
         let world = world();
         let project = seed_project(&world, ProjectStatus::Planning).await;
         let s = &world.service;
         let usd: Currency = "USD".parse().expect("a currency");
 
         let mut patch = empty_patch();
-        patch.planned_budget = Some(1_000_000);
         patch.currency = Some(usd.clone());
-        let changed = s
-            .update_project(world.developer, project.id, patch)
-            .await
-            .expect("no budget yet");
-        assert_eq!(changed.project.planned_budget.currency, usd);
-
-        let milestone = s
-            .create_milestone(
-                world.developer,
-                project.id,
-                CreateMilestone {
-                    allocated_budget: Some(25_000_000),
-                    ..create_milestone()
-                },
-            )
-            .await
-            .expect("a budget in the new currency");
-        assert_eq!(
-            milestone.allocated_budget,
-            Some(Money::new(25_000_000, usd.clone()))
-        );
-
-        let mut patch = empty_patch();
-        patch.planned_budget = Some(1_000_000);
-        patch.currency = Some(ngn());
         let error = s
             .update_project(world.developer, project.id, patch)
             .await
-            .expect_err("a budget exists");
+            .expect_err("currency is immutable");
         assert_eq!(
             error.parts(),
-            (409, "conflict", "milestones carry a budget in USD".into())
+            (
+                400,
+                "bad_request",
+                "currency cannot be changed after the project is created".into()
+            )
         );
+        let mut same = empty_patch();
+        same.currency = Some(project.planned_budget.currency.clone());
+        s.update_project(world.developer, project.id, same)
+            .await
+            .expect("sending the current currency is a no-op");
 
-        s.update_milestone(
-            world.developer,
-            project.id,
-            milestone.id,
-            UpdateMilestone {
-                allocated_budget: Some(None),
-                ..empty_milestone_patch()
-            },
-        )
-        .await
-        .expect("clear the budget");
-        let mut patch = empty_patch();
-        patch.planned_budget = Some(1_000_000);
-        patch.currency = Some(ngn());
-        assert_eq!(
-            code(s.update_project(world.developer, project.id, patch).await),
-            "ok",
-            "free again"
+        let mut created = create_project();
+        created.planned_budget = Money::new(100, "XAF".parse().expect("a currency"));
+        let error = s
+            .create_project(world.developer, world.workspace, created)
+            .await
+            .expect_err("unsupported currency");
+        assert!(
+            error.parts().2.contains("currency must be one of"),
+            "{error}"
         );
     }
 
@@ -2302,7 +2334,7 @@ mod tests {
         let access = TestAccess::default();
         let workspace = WorkspaceId(Uuid::new_v4());
         let developer = UserId(Uuid::new_v4());
-        access.grant(workspace, developer, Role::Developer);
+        access.grant(workspace, developer, Role::WorkspaceAdmin);
         let service = ProjectsService::new(
             Arc::new(store.clone()),
             Arc::new(access.clone()),
@@ -2640,7 +2672,7 @@ mod tests {
         let storage = FlakyStorage::default();
         let workspace = WorkspaceId(Uuid::new_v4());
         let developer = UserId(Uuid::new_v4());
-        access.grant(workspace, developer, Role::Developer);
+        access.grant(workspace, developer, Role::WorkspaceAdmin);
         let service = ProjectsService::new(
             Arc::new(store.clone()),
             Arc::new(access),
@@ -2835,7 +2867,7 @@ mod tests {
         let storage = IndestructibleStorage::default();
         let workspace = WorkspaceId(Uuid::new_v4());
         let developer = UserId(Uuid::new_v4());
-        access.grant(workspace, developer, Role::Developer);
+        access.grant(workspace, developer, Role::WorkspaceAdmin);
         let service = ProjectsService::new(
             Arc::new(store.clone()),
             Arc::new(access),

@@ -4,6 +4,7 @@
     api,
     failure,
     type BudgetSummary,
+    type Invitation,
     maxFilesPerUpdate,
     type MediaAttachment,
     type Milestone,
@@ -34,8 +35,15 @@
     type LedgerFilter,
   } from '../lib/ledger';
   import { auditFilename, buildAuditCsv, buildAuditPdf, reportThemeFromCss } from '../lib/audit';
-  import { canManageProjects, canReportProgress } from '../lib/permissions';
-  import { rolesIn, session } from '../lib/session.svelte';
+  import { roleLabel } from '../lib/invite';
+  import {
+    canManageProjects,
+    canReportProgress,
+    projectInviteRoles,
+    projectRoles,
+    type ProjectInviteRole,
+  } from '../lib/permissions';
+  import { session } from '../lib/session.svelte';
   import Button from '../lib/ui/Button.svelte';
   import Field from '../lib/ui/Field.svelte';
   import Lock from '../lib/ui/Lock.svelte';
@@ -62,7 +70,6 @@
   let description = $state('');
   let location = $state('');
   let budget = $state('');
-  let currency = $state('');
   let startDate = $state('');
   let targetDate = $state('');
 
@@ -107,9 +114,20 @@
   let includeVoided = $state(false);
   let exporting = $state(false);
 
-  const currentRoles = $derived(project ? rolesIn(project.workspaceId) : []);
+  let pendingInvites = $state<Invitation[]>([]);
+  let inviteEmail = $state('');
+  let inviteRole = $state<ProjectInviteRole>('client');
+  let inviteLink = $state<string | null>(null);
+  let inviteCopied = $state(false);
+  let inviteBusy = $state(false);
+
+  const currentRoles = $derived(project ? projectRoles(session.memberships, project.workspaceId, projectId) : []);
   const canManageProject = $derived(project !== null && canManageProjects(currentRoles));
   const canReport = $derived(project !== null && canReportProgress(currentRoles));
+  const inviteTargets = $derived(project ? projectInviteRoles(session.memberships, project.workspaceId, projectId) : []);
+  const selectedInviteRole = $derived(
+    inviteTargets.includes(inviteRole) ? inviteRole : (inviteTargets[0] ?? 'client'),
+  );
   const currentUserId = $derived(session.user?.id ?? null);
   const canLedger = $derived(currentRoles.some((role) => role === 'developer' || role === 'client'));
   const locked = $derived(project?.status === 'completed' || project?.status === 'archived');
@@ -132,8 +150,11 @@
       milestones = list;
       items = page.items;
       nextCursor = page.nextCursor;
-      if (rolesIn(detail.workspaceId).some((role) => role === 'developer' || role === 'client')) {
+      if (canManageProjects(projectRoles(session.memberships, detail.workspaceId, projectId))) {
         await refreshBudget();
+      }
+      if (projectInviteRoles(session.memberships, detail.workspaceId, projectId).length > 0) {
+        await loadPendingInvites(detail.workspaceId);
       }
     } catch (caught) {
       error = failure(caught, 'The project was not loaded.');
@@ -177,6 +198,59 @@
     }
   }
 
+  async function loadPendingInvites(workspaceId: string) {
+    try {
+      const list = await api.invitations(workspaceId);
+      pendingInvites = list.filter(
+        (invitation) => invitation.scopeType === 'project' && invitation.scopeId === projectId,
+      );
+    } catch (caught) {
+      error = failure(caught, 'The project invitations were not loaded.');
+    }
+  }
+
+  async function inviteToProject(event: SubmitEvent) {
+    event.preventDefault();
+    if (!project) return;
+    inviteBusy = true;
+    error = null;
+    notice = null;
+    try {
+      const result = await api.invite(project.workspaceId, {
+        email: inviteEmail,
+        role: selectedInviteRole,
+        scopeType: 'project',
+        scopeId: projectId,
+      });
+      inviteLink = window.location.origin + '/accept?token=' + encodeURIComponent(result.token);
+      inviteCopied = false;
+      inviteEmail = '';
+      notice = 'Invitation created.';
+      await loadPendingInvites(project.workspaceId);
+    } catch (caught) {
+      error = failure(caught, 'The invitation was not sent.');
+    } finally {
+      inviteBusy = false;
+    }
+  }
+
+  async function copyInviteLink() {
+    if (!inviteLink) return;
+    await navigator.clipboard?.writeText(inviteLink);
+    inviteCopied = true;
+  }
+
+  async function revokeInvite(id: string) {
+    if (!project) return;
+    error = null;
+    try {
+      await api.revoke(project.workspaceId, id);
+      await loadPendingInvites(project.workspaceId);
+    } catch (caught) {
+      error = failure(caught, 'The invitation was not revoked.');
+    }
+  }
+
   async function downloadAudit(format: 'csv' | 'pdf') {
     exporting = true;
     error = null;
@@ -215,7 +289,6 @@
     description = project.description;
     location = project.location ?? '';
     budget = project.plannedBudget;
-    currency = project.currency;
     startDate = project.startDate;
     targetDate = project.targetCompletionDate;
     nextStatus = project.status;
@@ -234,7 +307,6 @@
         description,
         location: location || null,
         plannedBudget: budget,
-        currency: currency.trim().toUpperCase(),
         startDate,
         targetCompletionDate: targetDate,
       });
@@ -762,7 +834,7 @@
             </Field>
             <Field label="Currency">
               {#snippet children(id)}
-                <input {id} bind:value={currency} maxlength="3" required />
+                <input {id} value={project?.currency ?? ''} disabled />
               {/snippet}
             </Field>
           </div>
@@ -815,6 +887,71 @@
           </Field>
           <Button type="submit" disabled={busy || nextStatus === project.status}>Change status</Button>
         </form>
+      {/if}
+    </section>
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Invite to this project</h2>
+          <p class="muted">Invite a developer or client to this project only.</p>
+        </div>
+      </div>
+      {#if pendingInvites.length > 0}
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th scope="col">Email</th>
+                <th scope="col">Role</th>
+                <th scope="col"><span class="sr-only">Action</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each pendingInvites as invitation (invitation.id)}
+                <tr>
+                  <td>{invitation.email}</td>
+                  <td>{roleLabel(invitation.role)}</td>
+                  <td class="actions">
+                    <Button size="small" variant="danger" onclick={() => revokeInvite(invitation.id)}>Revoke</Button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+        <div class="divider"></div>
+      {/if}
+      {#if inviteTargets.length > 0}
+        <form class="form-row" onsubmit={inviteToProject}>
+          <Field label="Email">
+            {#snippet children(id)}
+              <input {id} type="email" bind:value={inviteEmail} required />
+            {/snippet}
+          </Field>
+          <Field label="Role">
+            {#snippet children(id)}
+              <select {id} value={selectedInviteRole} onchange={(event) => (inviteRole = (event.currentTarget as HTMLSelectElement).value as ProjectInviteRole)}>
+                {#each inviteTargets as target (target)}
+                  <option value={target}>{roleLabel(target)}</option>
+                {/each}
+              </select>
+            {/snippet}
+          </Field>
+          <Button type="submit" variant="primary" disabled={inviteBusy}>Invite</Button>
+        </form>
+        {#if inviteLink}
+          <div class="token">
+            <div>
+              <p class="muted">Share this link once. It works for seven days.</p>
+              <code>{inviteLink}</code>
+            </div>
+            <Button size="small" onclick={copyInviteLink}>
+              {inviteCopied ? 'Copied' : 'Copy link'}
+            </Button>
+          </div>
+        {/if}
+      {:else}
+        <p class="muted">Only this project's developer or client can invite the counterpart.</p>
       {/if}
     </section>
   {:else if tab === 'milestones'}

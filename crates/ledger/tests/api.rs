@@ -14,7 +14,9 @@ use propty_ledger::LedgerService;
 use propty_ledger::adapters::http::router;
 use propty_ledger::adapters::notify::LogNotifications;
 use propty_ledger::in_memory::{InMemory, MemoryStorage};
-use propty_ledger::ports::outbound::{ProjectLookupPort, SessionResolver, WorkspaceAccessPort};
+use propty_ledger::ports::outbound::{
+    ProjectAccess, ProjectLookupPort, SessionResolver, WorkspaceAccessPort,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -38,14 +40,23 @@ impl TestAccess {
 
 #[async_trait]
 impl WorkspaceAccessPort for TestAccess {
-    async fn roles_in(&self, workspace: WorkspaceId, user: UserId) -> Result<Vec<Role>, AppError> {
-        Ok(self
+    async fn project_access(
+        &self,
+        workspace: WorkspaceId,
+        _project: ProjectId,
+        user: UserId,
+    ) -> Result<Option<ProjectAccess>, AppError> {
+        let roles = self
             .0
             .lock()
             .unwrap()
             .get(&(workspace, user))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok((!roles.is_empty()).then_some(ProjectAccess {
+            admin: false,
+            roles,
+        }))
     }
 
     async fn name_of(&self, user: UserId) -> Result<Option<String>, AppError> {
@@ -1167,6 +1178,15 @@ async fn invalid_fields_and_files_answer_in_the_error_contract() {
         Some(currency),
         "bad_request",
         "currency must be three uppercase ISO 4217 letters",
+    ));
+    let mut unsupported = payment(app.project, None);
+    unsupported["currency"] = json!("ABC");
+    cases.push((
+        "POST",
+        format!("/projects/{}/transactions", app.project.0),
+        Some(unsupported),
+        "bad_request",
+        "currency must be one of NGN, USD, GBP, EUR, GHS, KES, ZAR",
     ));
     let mut direction = payment(app.project, None);
     direction["direction"] = json!("cash");

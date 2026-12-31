@@ -24,6 +24,23 @@ export function milestoneStatusLabel(status: MilestoneStatus): string {
 
 const locale = 'en-GB';
 
+export const supportedCurrencies = ['NGN', 'USD', 'GBP', 'EUR', 'GHS', 'KES', 'ZAR'] as const;
+export type SupportedCurrency = (typeof supportedCurrencies)[number];
+
+const currencyNames: Record<SupportedCurrency, string> = {
+  NGN: 'Nigerian Naira',
+  USD: 'US Dollar',
+  GBP: 'British Pound',
+  EUR: 'Euro',
+  GHS: 'Ghanaian Cedi',
+  KES: 'Kenyan Shilling',
+  ZAR: 'South African Rand',
+};
+
+export function currencyLabel(code: SupportedCurrency): string {
+  return `${code} — ${currencyNames[code]}`;
+}
+
 /** `1250000.00` in NGN as `₦1,250,000.00`. Two decimals are exact in a double. */
 export function formatMoney(decimal: string, currency: string): string {
   return new Intl.NumberFormat(locale, { style: 'currency', currency, currencyDisplay: 'narrowSymbol' }).format(

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use propty_core::{
-    AppError, LedgerScopeType, Money, ProjectId, Role, ScopeId, TransactionEventId, TransactionId,
-    TransactionStatus, UserId, WorkspaceId,
+    AppError, Currency, LedgerScopeType, Money, ProjectId, Role, ScopeId, TransactionEventId,
+    TransactionId, TransactionStatus, UserId, WorkspaceId,
 };
 use uuid::Uuid;
 
@@ -37,22 +37,31 @@ impl LedgerService {
         }
     }
 
-    async fn access_roles(
+    async fn project_roles(
         access: &dyn WorkspaceAccessPort,
         workspace: WorkspaceId,
+        project: ProjectId,
         caller: UserId,
     ) -> Result<Vec<Role>, AppError> {
-        let roles = access.roles_in(workspace, caller).await?;
-        if roles.is_empty() {
+        let Some(access) = access.project_access(workspace, project, caller).await? else {
             return Err(AppError::NotFound("workspace".into()));
-        }
-        if !roles
-            .iter()
-            .any(|role| matches!(role, Role::Developer | Role::Client))
-        {
+        };
+        let roles: Vec<Role> = access
+            .roles
+            .into_iter()
+            .filter(|role| matches!(role, Role::Developer | Role::Client))
+            .collect();
+        if roles.is_empty() {
             return Err(AppError::Forbidden);
         }
         Ok(roles)
+    }
+
+    fn project_of(scope_type: LedgerScopeType, scope_id: ScopeId) -> Result<ProjectId, AppError> {
+        match scope_type {
+            LedgerScopeType::Project => Ok(ProjectId(scope_id.0)),
+            LedgerScopeType::Asset => Err(AppError::NotFound("scope".into())),
+        }
     }
 
     fn creator_role(roles: &[Role]) -> Role {
@@ -166,7 +175,7 @@ impl LedgerService {
             ScopeId(project.0),
         )
         .await?;
-        Self::access_roles(self.access.as_ref(), workspace, caller).await?;
+        Self::project_roles(self.access.as_ref(), workspace, project, caller).await?;
         let header = self
             .projects
             .project_header(project)
@@ -212,9 +221,16 @@ impl LedgerUseCases for LedgerService {
         let workspace =
             Self::scope_workspace(self.projects.as_ref(), request.scope_type, request.scope_id)
                 .await?;
-        let roles = Self::access_roles(self.access.as_ref(), workspace, caller).await?;
+        let project = Self::project_of(request.scope_type, request.scope_id)?;
+        let roles = Self::project_roles(self.access.as_ref(), workspace, project, caller).await?;
         let created_by_role = Self::creator_role(&roles);
         check_ledger_role(created_by_role)?;
+        if !request.amount.currency.is_supported() {
+            return Err(AppError::validation(
+                "currency",
+                &format!("one of {}", Currency::supported_list()),
+            ));
+        }
         validate_amount(&request.amount)?;
         let payment_reference = validate_reference(&request.payment_reference)?;
         let description = validate_description(&request.description)?;
@@ -282,7 +298,10 @@ impl LedgerUseCases for LedgerService {
     ) -> Result<Transaction, AppError> {
         let mut tx = self.transactor.begin().await?;
         let current = Self::transaction_of(&mut *tx, transaction).await?;
-        let roles = Self::access_roles(self.access.as_ref(), current.workspace_id, caller).await?;
+        let project = Self::project_of(current.scope_type, current.scope_id)?;
+        let roles =
+            Self::project_roles(self.access.as_ref(), current.workspace_id, project, caller)
+                .await?;
         let now = Utc::now();
         let mut next = current.clone();
         let actor_role = verify(&mut next, caller, &roles, now)?;
@@ -309,7 +328,10 @@ impl LedgerUseCases for LedgerService {
     ) -> Result<Transaction, AppError> {
         let mut tx = self.transactor.begin().await?;
         let current = Self::transaction_of(&mut *tx, transaction).await?;
-        let roles = Self::access_roles(self.access.as_ref(), current.workspace_id, caller).await?;
+        let project = Self::project_of(current.scope_type, current.scope_id)?;
+        let roles =
+            Self::project_roles(self.access.as_ref(), current.workspace_id, project, caller)
+                .await?;
         let now = Utc::now();
         let mut next = current.clone();
         let actor_role = dispute(&mut next, caller, &roles, &reason, now)?;
@@ -336,7 +358,10 @@ impl LedgerUseCases for LedgerService {
     ) -> Result<Transaction, AppError> {
         let mut tx = self.transactor.begin().await?;
         let current = Self::transaction_of(&mut *tx, transaction).await?;
-        let _roles = Self::access_roles(self.access.as_ref(), current.workspace_id, caller).await?;
+        let project = Self::project_of(current.scope_type, current.scope_id)?;
+        let _roles =
+            Self::project_roles(self.access.as_ref(), current.workspace_id, project, caller)
+                .await?;
         let (proof, proof_bytes) = Self::staged_proof(request.proof)?;
         let changes = ResubmitChanges {
             amount: request
@@ -384,7 +409,10 @@ impl LedgerUseCases for LedgerService {
     ) -> Result<Transaction, AppError> {
         let mut tx = self.transactor.begin().await?;
         let current = Self::transaction_of(&mut *tx, transaction).await?;
-        let _roles = Self::access_roles(self.access.as_ref(), current.workspace_id, caller).await?;
+        let project = Self::project_of(current.scope_type, current.scope_id)?;
+        let _roles =
+            Self::project_roles(self.access.as_ref(), current.workspace_id, project, caller)
+                .await?;
         let now = Utc::now();
         let mut next = current.clone();
         let actor_role = void(&mut next, caller, now)?;
@@ -410,7 +438,8 @@ impl LedgerUseCases for LedgerService {
     ) -> Result<TransactionDetail, AppError> {
         let mut tx = self.transactor.begin().await?;
         let found = Self::transaction_of(&mut *tx, transaction).await?;
-        Self::access_roles(self.access.as_ref(), found.workspace_id, caller).await?;
+        let project = Self::project_of(found.scope_type, found.scope_id)?;
+        Self::project_roles(self.access.as_ref(), found.workspace_id, project, caller).await?;
         let events = tx.list_events(found.id).await?;
         tx.commit().await?;
         Ok(TransactionDetail {
@@ -427,7 +456,8 @@ impl LedgerUseCases for LedgerService {
         let workspace =
             Self::scope_workspace(self.projects.as_ref(), request.scope_type, request.scope_id)
                 .await?;
-        Self::access_roles(self.access.as_ref(), workspace, caller).await?;
+        let project = Self::project_of(request.scope_type, request.scope_id)?;
+        Self::project_roles(self.access.as_ref(), workspace, project, caller).await?;
         let limit = request.limit.unwrap_or(DEFAULT_PAGE_SIZE);
         check_page_size(limit)?;
         let before = request.cursor.as_deref().map(decode_cursor).transpose()?;
@@ -471,7 +501,8 @@ impl LedgerUseCases for LedgerService {
     ) -> Result<ProofDownload, AppError> {
         let mut tx = self.transactor.begin().await?;
         let found = Self::transaction_of(&mut *tx, transaction).await?;
-        Self::access_roles(self.access.as_ref(), found.workspace_id, caller).await?;
+        let project = Self::project_of(found.scope_type, found.scope_id)?;
+        Self::project_roles(self.access.as_ref(), found.workspace_id, project, caller).await?;
         let proof = found
             .proof
             .clone()
@@ -508,7 +539,7 @@ impl LedgerUseCases for LedgerService {
             ScopeId(project.0),
         )
         .await?;
-        Self::access_roles(self.access.as_ref(), workspace, caller).await?;
+        Self::project_roles(self.access.as_ref(), workspace, project, caller).await?;
         let header = self
             .projects
             .project_header(project)
@@ -654,18 +685,23 @@ mod tests {
 
     #[async_trait]
     impl WorkspaceAccessPort for TestAccess {
-        async fn roles_in(
+        async fn project_access(
             &self,
             workspace: WorkspaceId,
+            _project: ProjectId,
             user: UserId,
-        ) -> Result<Vec<Role>, AppError> {
-            Ok(self
+        ) -> Result<Option<ProjectAccess>, AppError> {
+            let roles = self
                 .0
                 .lock()
                 .unwrap()
                 .get(&(workspace, user))
                 .cloned()
-                .unwrap_or_default())
+                .unwrap_or_default();
+            Ok((!roles.is_empty()).then_some(ProjectAccess {
+                admin: false,
+                roles,
+            }))
         }
 
         async fn name_of(&self, user: UserId) -> Result<Option<String>, AppError> {

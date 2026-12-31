@@ -6,11 +6,40 @@ use propty_core::{
 
 use crate::domain::{MediaAttachment, Milestone, ProgressUpdate, Project, UpdateQuery};
 
-/// The caller's roles in the workspace, whatever their scope. The
-/// composition root fills it from identity's inbound port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAccess {
+    pub admin: bool,
+    pub roles: Vec<Role>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceAccess {
+    Admin,
+    Scoped {
+        roles: Vec<Role>,
+        project_ids: Vec<ProjectId>,
+    },
+}
+
+/// How the caller reaches the workspace and one project in it. The
+/// composition root fills this from identity's scoped memberships.
 #[async_trait]
 pub trait WorkspaceAccessPort: Send + Sync {
-    async fn roles_in(&self, workspace: WorkspaceId, user: UserId) -> Result<Vec<Role>, AppError>;
+    /// None when the caller has no membership in the workspace.
+    async fn workspace_access(
+        &self,
+        workspace: WorkspaceId,
+        user: UserId,
+    ) -> Result<Option<WorkspaceAccess>, AppError>;
+    /// None when the caller has no membership in the workspace; Some holds
+    /// the roles that cover this project. A workspace owner carries their
+    /// operating role here.
+    async fn project_access(
+        &self,
+        workspace: WorkspaceId,
+        project: ProjectId,
+        user: UserId,
+    ) -> Result<Option<ProjectAccess>, AppError>;
 }
 
 /// The user behind a session token, or `None` when the token is unknown,

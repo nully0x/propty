@@ -11,8 +11,10 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use propty_core::{MembershipId, Role, UserId, WorkspaceId};
 use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
 use propty_identity::adapters::http::{CookieOptions, router};
+use propty_identity::domain::Scope as IdentityScope;
 use propty_identity::domain::{InvitationStatus, Membership, Scope};
 use propty_identity::in_memory::InMemory;
+use propty_identity::ports::outbound::ScopeDirectoryPort;
 use propty_identity::{IdentityService, IdentityUseCases};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -21,12 +23,26 @@ use uuid::Uuid;
 const PASSWORD: &str = "correct horse battery staple";
 const BASE: &str = "/api/v1/identity";
 
+struct AllScopes;
+
+#[async_trait::async_trait]
+impl ScopeDirectoryPort for AllScopes {
+    async fn scope_exists(
+        &self,
+        _workspace: WorkspaceId,
+        _scope: IdentityScope,
+    ) -> Result<bool, propty_core::AppError> {
+        Ok(true)
+    }
+}
+
 fn app(secure: bool) -> (Router, InMemory) {
     let store = InMemory::default();
     let identity: Arc<dyn IdentityUseCases> = Arc::new(IdentityService::new(
         Arc::new(store.clone()),
         Arc::new(ArgonHasher),
         Arc::new(RandomTokens),
+        Arc::new(AllScopes),
     ));
     let router = router(identity, CookieOptions { secure });
     (Router::new().nest(BASE, router), store)
@@ -287,7 +303,11 @@ async fn a_session_works_as_a_bearer_token_and_as_a_cookie_with_the_right_flags(
             let (status, _, me) = send(&app, "GET", "/me", None, Some(credential)).await;
             assert_eq!(status, StatusCode::OK, "{me}");
             assert_eq!(me["user"]["email"], "cookie@example.com", "{me}");
-            assert_eq!(me["memberships"][0]["role"], "client", "{me}");
+            assert_eq!(me["memberships"][0]["role"], "workspace_admin", "{me}");
+            assert_eq!(
+                me["memberships"][0]["workspace_owner_role"], "client",
+                "{me}"
+            );
             assert_eq!(me["memberships"][0]["workspace_name"], "Acme Homes", "{me}");
             assert_eq!(me["memberships"][0]["scope_type"], "workspace", "{me}");
         }
@@ -318,7 +338,11 @@ async fn register_creates_the_workspace_and_refuses_a_taken_email_or_a_role_that
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["memberships"][0]["role"], "developer", "{body}");
+    assert_eq!(body["memberships"][0]["role"], "workspace_admin", "{body}");
+    assert_eq!(
+        body["memberships"][0]["workspace_owner_role"], "developer",
+        "{body}"
+    );
     assert!(
         body["memberships"][0]["workspace_slug"]
             .as_str()
@@ -348,7 +372,7 @@ async fn register_creates_the_workspace_and_refuses_a_taken_email_or_a_role_that
         "a taken email",
     );
 
-    for role in ["tenant", "property_manager", "owner"] {
+    for role in ["tenant", "property_manager", "workspace_admin", "owner"] {
         let (status, _, response) = send(
             &app,
             "POST",
@@ -401,101 +425,175 @@ async fn login_answers_the_same_401_for_a_wrong_password_and_an_unknown_email() 
 async fn invitations_follow_the_matrix_over_http() {
     let (app, store) = app(false);
     let (developer_id, developer_token, workspace) = developer(&app, "developer@example.com").await;
-    let property = json!({ "scope_type": "property", "scope_id": Uuid::new_v4().to_string() });
+    let project = Uuid::new_v4();
+    let other_project = Uuid::new_v4();
+    let asset = Uuid::new_v4();
+    let project_scope = json!({ "scope_type": "project", "scope_id": project.to_string() });
+    let other_project_scope =
+        json!({ "scope_type": "project", "scope_id": other_project.to_string() });
+    let asset_scope = json!({ "scope_type": "asset", "scope_id": asset.to_string() });
     let workspace_scope = json!({ "scope_type": "workspace" });
 
-    let mut tokens = Vec::new();
-    for role in ["client", "property_manager", "tenant"] {
-        let (id, token) = register(&app, &format!("{role}@example.com")).await;
-        add_member(
-            &store,
-            &workspace,
-            &id,
-            role.parse().expect("role"),
-            Scope::workspace(),
-        );
-        tokens.push(token);
-    }
+    let project_dev = register(&app, "project-dev@example.com").await;
+    let project_client = register(&app, "project-client@example.com").await;
+    let asset_client = register(&app, "asset-client@example.com").await;
+    let manager = register(&app, "manager@example.com").await;
+    let tenant = register(&app, "tenant@example.com").await;
+    let (_, outsider) = register(&app, "outsider@example.com").await;
     add_member(
         &store,
         &workspace,
-        &developer_id,
+        &project_dev.0,
         Role::Developer,
-        Scope::workspace(),
+        IdentityScope::project(propty_core::ScopeId(project)),
     );
-    let (client, manager, tenant) = (&tokens[0], &tokens[1], &tokens[2]);
-    let (_, outsider) = register(&app, "outsider@example.com").await;
+    add_member(
+        &store,
+        &workspace,
+        &project_client.0,
+        Role::Client,
+        IdentityScope::project(propty_core::ScopeId(project)),
+    );
+    add_member(
+        &store,
+        &workspace,
+        &asset_client.0,
+        Role::Client,
+        IdentityScope::asset(propty_core::ScopeId(asset)),
+    );
+    add_member(
+        &store,
+        &workspace,
+        &manager.0,
+        Role::PropertyManager,
+        IdentityScope::asset(propty_core::ScopeId(asset)),
+    );
+    add_member(
+        &store,
+        &workspace,
+        &tenant.0,
+        Role::Tenant,
+        IdentityScope::asset(propty_core::ScopeId(asset)),
+    );
 
     let cases: Vec<(&str, &str, &str, Value, StatusCode, &str)> = vec![
         (
-            "developer invites a client at the workspace",
+            "owner invites a client at the project",
             &developer_token,
             "client",
-            workspace_scope.clone(),
+            project_scope.clone(),
             StatusCode::CREATED,
             "",
         ),
         (
-            "client invites a developer at the workspace",
-            client,
-            "developer",
-            workspace_scope.clone(),
+            "owner invites a client at the asset",
+            &developer_token,
+            "client",
+            asset_scope.clone(),
             StatusCode::CREATED,
             "",
         ),
         (
-            "client invites a manager at a property",
-            client,
+            "owner invites a manager at the asset",
+            &developer_token,
             "property_manager",
-            property.clone(),
+            asset_scope.clone(),
             StatusCode::CREATED,
             "",
         ),
         (
-            "client invites a tenant at the workspace",
-            client,
+            "owner invites a tenant at the asset",
+            &developer_token,
             "tenant",
+            asset_scope.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "owner invites a client at the workspace",
+            &developer_token,
+            "client",
             workspace_scope.clone(),
             StatusCode::BAD_REQUEST,
             "bad_request",
         ),
         (
-            "client invites a tenant at a property",
-            client,
-            "tenant",
-            property.clone(),
-            StatusCode::CREATED,
-            "",
-        ),
-        (
-            "developer invites a tenant at a property",
+            "owner invites another admin",
             &developer_token,
-            "tenant",
-            property.clone(),
+            "workspace_admin",
+            workspace_scope.clone(),
             StatusCode::FORBIDDEN,
             "forbidden",
         ),
         (
-            "manager invites a tenant at a property",
-            manager,
+            "project developer invites a client on the project",
+            &project_dev.1,
+            "client",
+            project_scope.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "project developer invites on another project",
+            &project_dev.1,
+            "client",
+            other_project_scope.clone(),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            "project client invites a developer on the project",
+            &project_client.1,
+            "developer",
+            project_scope.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "project client invites a manager on an asset",
+            &project_client.1,
+            "property_manager",
+            asset_scope.clone(),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            "asset client invites a manager on the asset",
+            &asset_client.1,
+            "property_manager",
+            asset_scope.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "asset client invites a tenant on the asset",
+            &asset_client.1,
             "tenant",
-            property.clone(),
+            asset_scope.clone(),
+            StatusCode::CREATED,
+            "",
+        ),
+        (
+            "manager invites a tenant at the asset",
+            &manager.1,
+            "tenant",
+            asset_scope.clone(),
             StatusCode::CREATED,
             "",
         ),
         (
             "tenant invites anyone",
-            tenant,
+            &tenant.1,
             "client",
-            workspace_scope.clone(),
+            asset_scope.clone(),
             StatusCode::FORBIDDEN,
             "forbidden",
         ),
         (
             "a non-member invites",
-            outsider.as_str(),
+            &outsider,
             "client",
-            workspace_scope.clone(),
+            project_scope.clone(),
             StatusCode::NOT_FOUND,
             "not_found",
         ),
@@ -534,10 +632,11 @@ async fn invitations_follow_the_matrix_over_http() {
             assert_eq!(response["error"]["code"], code, "{label}: {response}");
         }
     }
+    let _ = (developer_id, other_project);
 }
 
 fn workspace_scope() -> Value {
-    json!({ "scope_type": "workspace" })
+    json!({ "scope_type": "project", "scope_id": Uuid::new_v4().to_string() })
 }
 
 #[tokio::test]
@@ -655,15 +754,26 @@ async fn accepting_creates_an_account_for_a_new_email_and_needs_the_session_for_
 async fn revoke_is_for_the_inviter_or_the_workspace_creator() {
     let (app, store) = app(false);
     let (_, creator_token, workspace) = developer(&app, "creator@example.com").await;
+    let project_id = Uuid::new_v4();
+    let project_scope = json!({ "scope_type": "project", "scope_id": project_id.to_string() });
+    let asset_scope = json!({ "scope_type": "asset", "scope_id": Uuid::new_v4().to_string() });
     let mut members = Vec::new();
     for local in ["client", "another", "tenant"] {
         let (id, token) = register(&app, &format!("{local}@example.com")).await;
-        let role = if local == "tenant" {
-            Role::Tenant
+        let (role, scope) = if local == "tenant" {
+            (
+                Role::Tenant,
+                IdentityScope::asset(propty_core::ScopeId(
+                    Uuid::parse_str(asset_scope["scope_id"].as_str().unwrap()).unwrap(),
+                )),
+            )
         } else {
-            Role::Client
+            (
+                Role::Client,
+                IdentityScope::project(propty_core::ScopeId(project_id)),
+            )
         };
-        add_member(&store, &workspace, &id, role, Scope::workspace());
+        add_member(&store, &workspace, &id, role, scope);
         members.push(token);
     }
     let (client, another, tenant) = (&members[0], &members[1], &members[2]);
@@ -675,7 +785,7 @@ async fn revoke_is_for_the_inviter_or_the_workspace_creator() {
         &workspace,
         "x@example.com",
         "developer",
-        workspace_scope(),
+        project_scope.clone(),
     )
     .await;
     let (_, by_another) = invite(
@@ -684,7 +794,7 @@ async fn revoke_is_for_the_inviter_or_the_workspace_creator() {
         &workspace,
         "y@example.com",
         "developer",
-        workspace_scope(),
+        project_scope.clone(),
     )
     .await;
     let (_, pending) = invite(
@@ -693,7 +803,7 @@ async fn revoke_is_for_the_inviter_or_the_workspace_creator() {
         &workspace,
         "z@example.com",
         "developer",
-        workspace_scope(),
+        project_scope.clone(),
     )
     .await;
     let revoke = |id: &Value| {
@@ -839,7 +949,7 @@ async fn invalid_input_answers_in_the_error_contract() {
         ),
         (
             invitations.as_str(),
-            json!({ "email": "a@b.c", "role": "tenant", "scope_type": "property" }),
+            json!({ "email": "a@b.c", "role": "tenant", "scope_type": "asset" }),
             "scope_id",
         ),
         ("/invitations/accept", json!({}), "token"),

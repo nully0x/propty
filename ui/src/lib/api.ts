@@ -12,6 +12,7 @@ export interface Membership {
   workspaceId: string;
   workspaceName: string;
   workspaceSlug: string;
+  workspaceOwnerRole: Role;
   role: Role;
   scopeType: ScopeType;
   scopeId: string | null;
@@ -116,8 +117,8 @@ function integer(value: unknown): number {
   return value;
 }
 
-const roles: readonly Role[] = ['developer', 'client', 'property_manager', 'tenant'];
-const scopeTypes: readonly ScopeType[] = ['workspace', 'property'];
+const roles: readonly Role[] = ['workspace_admin', 'developer', 'client', 'property_manager', 'tenant'];
+const scopeTypes: readonly ScopeType[] = ['workspace', 'project', 'asset'];
 const statuses: readonly InvitationStatus[] = ['pending', 'accepted', 'revoked'];
 
 function parseUser(value: unknown): UserProfile {
@@ -137,6 +138,7 @@ function parseMembership(value: unknown): Membership {
     workspaceId: text(m.workspace_id),
     workspaceName: text(m.workspace_name),
     workspaceSlug: text(m.workspace_slug),
+    workspaceOwnerRole: oneOf(m.workspace_owner_role, roles),
     role: oneOf(m.role, roles),
     scopeType: oneOf(m.scope_type, scopeTypes),
     scopeId: nullableText(m.scope_id),

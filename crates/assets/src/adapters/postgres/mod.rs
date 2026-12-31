@@ -1,9 +1,13 @@
 mod asset_repo;
 mod document_repo;
+mod import_repo;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
-use propty_core::{AppError, AssetSourceType, AssetStatus, AssetType, DocumentCategory};
+use propty_core::{
+    AppError, AssetSourceType, AssetStatus, AssetType, DocumentCategory, ImportBatchStatus,
+    ImportFormat,
+};
 use sqlx::Transaction as SqlxTransaction;
 use sqlx::postgres::PgPool;
 
@@ -60,6 +64,16 @@ pub(super) fn asset_status(text: &str) -> Result<AssetStatus, AppError> {
 pub(super) fn asset_source(text: &str) -> Result<AssetSourceType, AppError> {
     text.parse()
         .map_err(|_| AppError::Internal(anyhow!("unknown asset source {text:?}")))
+}
+
+pub(super) fn import_format(text: &str) -> Result<ImportFormat, AppError> {
+    text.parse()
+        .map_err(|_| AppError::Internal(anyhow!("unknown import format {text:?}")))
+}
+
+pub(super) fn import_status(text: &str) -> Result<ImportBatchStatus, AppError> {
+    text.parse()
+        .map_err(|_| AppError::Internal(anyhow!("unknown import status {text:?}")))
 }
 
 pub(super) fn document_category(text: &str) -> Result<DocumentCategory, AppError> {

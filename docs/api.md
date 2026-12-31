@@ -1073,6 +1073,7 @@ An asset response:
   "bedrooms": 4,
   "bathrooms": 3,
   "status": "active",
+  "import_batch_id": null,
   "created_by_user_id": "uuid",
   "handed_over_at": "2026-03-01T10:00:00Z",
   "created_at": "2026-03-01T10:00:00Z",
@@ -1138,6 +1139,62 @@ same role/visibility check. Images are `inline`; PDFs are `attachment`. The
 response sets `X-Content-Type-Options: nosniff`,
 `Content-Security-Policy: default-src 'none'; sandbox`, and
 `Cache-Control: private, no-store`.
+
+### Auditable asset import
+
+Workspace owners and clients can import assets in two steps. The raw file is
+stored in object storage during the dry run; commit re-reads that exact file.
+
+```bash
+# 1. Dry run: upload the CSV once and get a preview report with batch_id.
+curl -i -X POST -H 'authorization: Bearer $OWNER' \
+  localhost:4000/api/v1/assets/workspaces/$WORKSPACE/import \
+  -F 'file=@assets.csv;type=text/csv'
+
+# 2. Commit the previewed batch; skip invalid rows when requested.
+curl -i -X POST -H 'authorization: Bearer $OWNER' \
+  'localhost:4000/api/v1/assets/workspaces/$WORKSPACE/import/$BATCH/commit?skip_invalid=true'
+
+# 3. History and original-file download.
+curl -H 'authorization: Bearer $OWNER' \
+  localhost:4000/api/v1/assets/workspaces/$WORKSPACE/imports
+curl -i -H 'authorization: Bearer $OWNER' \
+  localhost:4000/api/v1/assets/imports/$BATCH/download
+```
+
+CSV headers are case-insensitive and spaces/hyphens become underscores:
+required `name` and `asset_type`; optional `location` (`address`), `size`
+(`size_sqm`/`area`), `bedrooms`, `bathrooms`, and `status`. Unknown columns
+are ignored. A `.json` file or `application/json` content type takes a JSON
+array of row objects with the same field names. Files are limited to 10 MiB.
+
+The preview report is a JSON object with `id`/`batch_id`,
+`workspace_id`, `uploaded_by_user_id`, `format`, `original_file_name`,
+`file_size_bytes`, `total_rows`, `valid_count`, `failed_count`,
+`status` (`previewed`, `committed`, or `failed`), `created_at`,
+`committed_at`, `download_url`, and `errors` entries of
+`{"row": n, "message": "…"}`. Row numbers are physical CSV record lines
+(the header is line 1).
+
+Commit validates the stored bytes again. With invalid rows and
+`skip_invalid=false` (the default) it answers 400 and leaves the batch
+previewed; with `skip_invalid=true` it inserts only the valid rows as
+`external_direct` assets stamped with `import_batch_id` and marks the batch
+`committed` in one transaction. A second commit answers 409 `conflict` with
+`import has already been committed`. The download returns the exact stored
+file bytes as `text/csv` or `application/json` with an attachment
+filename.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 201 | | previewed batch report |
+| 200 | | committed report, history, or original file |
+| 400 | `bad_request` | malformed CSV/JSON, missing required header, no file, or invalid rows without `skip_invalid` |
+| 401 | `unauthorized` | no session |
+| 403 | `forbidden` | caller is not a workspace owner or client |
+| 404 | `not_found` | workspace/batch missing or caller is not a workspace member |
+| 409 | `conflict` | double commit or failed batch |
+| 413 | `payload_too_large` | import file above 10 MiB |
 
 ## Walkthrough
 

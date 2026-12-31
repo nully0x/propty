@@ -18,6 +18,22 @@ pub fn router(assets: Arc<dyn AssetsUseCases>, sessions: Arc<dyn SessionResolver
         )
         .route("/workspaces/{workspace_id}", get(handlers::list_assets))
         .route(
+            "/workspaces/{workspace_id}/import",
+            post(handlers::import_assets).layer(DefaultBodyLimit::max(handlers::IMPORT_BODY_LIMIT)),
+        )
+        .route(
+            "/workspaces/{workspace_id}/import/{batch_id}/commit",
+            post(handlers::commit_import),
+        )
+        .route(
+            "/workspaces/{workspace_id}/imports",
+            get(handlers::list_imports),
+        )
+        .route(
+            "/imports/{batch_id}/download",
+            get(handlers::download_import),
+        )
+        .route(
             "/projects/{project_id}/asset",
             get(handlers::get_project_asset),
         )

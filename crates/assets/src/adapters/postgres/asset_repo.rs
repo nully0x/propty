@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use propty_core::{AppError, AssetId, ProjectId, UserId, WorkspaceId};
+use propty_core::{AppError, AssetId, ImportBatchId, ProjectId, UserId, WorkspaceId};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -21,6 +21,7 @@ struct AssetRow {
     bedrooms: Option<i32>,
     bathrooms: Option<i32>,
     status: String,
+    import_batch_id: Option<Uuid>,
     created_by_user_id: Uuid,
     handed_over_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
@@ -43,6 +44,7 @@ impl TryFrom<AssetRow> for Asset {
             bedrooms: row.bedrooms,
             bathrooms: row.bathrooms,
             status: asset_status(&row.status)?,
+            import_batch_id: row.import_batch_id.map(ImportBatchId),
             created_by_user_id: UserId(row.created_by_user_id),
             handed_over_at: row.handed_over_at,
             created_at: row.created_at,
@@ -55,8 +57,8 @@ impl TryFrom<AssetRow> for Asset {
 impl AssetRepository for PgTx {
     async fn create_asset(&mut self, asset: &Asset) -> Result<(), AppError> {
         sqlx::query(
-            "insert into assets (id, workspace_id, source_type, source_project_id, name, asset_type, location, size, bedrooms, bathrooms, status, created_by_user_id, handed_over_at, created_at, updated_at)
-             values ($1, $2, $3::asset_source_type, $4, $5, $6::asset_type, $7, $8, $9, $10, $11::asset_status, $12, $13, $14, $15)",
+            "insert into assets (id, workspace_id, source_type, source_project_id, name, asset_type, location, size, bedrooms, bathrooms, status, import_batch_id, created_by_user_id, handed_over_at, created_at, updated_at)
+             values ($1, $2, $3::asset_source_type, $4, $5, $6::asset_type, $7, $8, $9, $10, $11::asset_status, $12, $13, $14, $15, $16)",
         )
         .bind(asset.id.0)
         .bind(asset.workspace_id.0)
@@ -69,6 +71,7 @@ impl AssetRepository for PgTx {
         .bind(asset.bedrooms)
         .bind(asset.bathrooms)
         .bind(asset.status.as_str())
+        .bind(asset.import_batch_id.map(|id| id.0))
         .bind(asset.created_by_user_id.0)
         .bind(asset.handed_over_at)
         .bind(asset.created_at)
@@ -89,7 +92,7 @@ impl AssetRepository for PgTx {
 
     async fn find_asset(&mut self, id: AssetId) -> Result<Option<Asset>, AppError> {
         sqlx::query_as::<_, AssetRow>(
-            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, created_by_user_id, handed_over_at, created_at, updated_at from assets where id = $1",
+            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, import_batch_id, created_by_user_id, handed_over_at, created_at, updated_at from assets where id = $1",
         )
             .bind(id.0)
             .fetch_optional(&mut *self.tx)
@@ -104,7 +107,7 @@ impl AssetRepository for PgTx {
         project: ProjectId,
     ) -> Result<Option<Asset>, AppError> {
         sqlx::query_as::<_, AssetRow>(
-            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, created_by_user_id, handed_over_at, created_at, updated_at from assets where source_type = 'project_handover' and source_project_id = $1",
+            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, import_batch_id, created_by_user_id, handed_over_at, created_at, updated_at from assets where source_type = 'project_handover' and source_project_id = $1",
         )
         .bind(project.0)
         .fetch_optional(&mut *self.tx)
@@ -119,7 +122,7 @@ impl AssetRepository for PgTx {
         workspace: WorkspaceId,
     ) -> Result<Vec<Asset>, AppError> {
         let rows: Vec<AssetRow> = sqlx::query_as(
-            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, created_by_user_id, handed_over_at, created_at, updated_at from assets where workspace_id = $1 order by created_at, id",
+            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, import_batch_id, created_by_user_id, handed_over_at, created_at, updated_at from assets where workspace_id = $1 order by created_at, id",
         )
         .bind(workspace.0)
         .fetch_all(&mut *self.tx)
@@ -138,7 +141,7 @@ impl AssetRepository for PgTx {
         }
         let ids: Vec<Uuid> = ids.iter().map(|id| id.0).collect();
         let rows: Vec<AssetRow> = sqlx::query_as(
-            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, created_by_user_id, handed_over_at, created_at, updated_at from assets where workspace_id = $1 and id = any($2) order by created_at, id",
+            "select id, workspace_id, source_type::text as source_type, source_project_id, name, asset_type::text as asset_type, location, size, bedrooms, bathrooms, status::text as status, import_batch_id, created_by_user_id, handed_over_at, created_at, updated_at from assets where workspace_id = $1 and id = any($2) order by created_at, id",
         )
         .bind(workspace.0)
         .bind(&ids)

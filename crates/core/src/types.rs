@@ -578,6 +578,70 @@ impl FromStr for DocumentCategory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportFormat {
+    Csv,
+    Json,
+}
+
+impl ImportFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportFormat::Csv => "csv",
+            ImportFormat::Json => "json",
+        }
+    }
+
+    pub const ALL: [ImportFormat; 2] = [ImportFormat::Csv, ImportFormat::Json];
+}
+
+impl FromStr for ImportFormat {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|format| format.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportBatchStatus {
+    Previewed,
+    Committed,
+    Failed,
+}
+
+impl ImportBatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportBatchStatus::Previewed => "previewed",
+            ImportBatchStatus::Committed => "committed",
+            ImportBatchStatus::Failed => "failed",
+        }
+    }
+
+    pub const ALL: [ImportBatchStatus; 3] = [
+        ImportBatchStatus::Previewed,
+        ImportBatchStatus::Committed,
+        ImportBatchStatus::Failed,
+    ];
+}
+
+impl FromStr for ImportBatchStatus {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

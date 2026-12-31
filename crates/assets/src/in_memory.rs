@@ -2,17 +2,20 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use propty_core::{
-    AppError, AssetDocumentId, AssetId, AssetSourceType, DocumentCategory, ProjectId, WorkspaceId,
+    AppError, AssetDocumentId, AssetId, AssetSourceType, DocumentCategory, ImportBatchId,
+    ImportBatchStatus, ProjectId, WorkspaceId,
 };
 
-use crate::domain::{Asset, AssetDocument};
+use crate::domain::{Asset, AssetDocument, ImportBatch};
 use crate::ports::*;
 
 #[derive(Clone, Default)]
 pub struct Data {
     pub assets: Vec<Asset>,
     pub documents: Vec<AssetDocument>,
+    pub import_batches: Vec<ImportBatch>,
 }
 
 #[derive(Clone, Default)]
@@ -197,6 +200,78 @@ impl DocumentRepository for Tx {
         if self.data.documents.len() == before {
             return Err(AppError::NotFound("document".into()));
         }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ImportBatchRepository for Tx {
+    async fn create_import_batch(&mut self, batch: &ImportBatch) -> Result<(), AppError> {
+        if self
+            .data
+            .import_batches
+            .iter()
+            .any(|other| other.id == batch.id || other.storage_key == batch.storage_key)
+        {
+            return Err(AppError::Conflict(
+                "a record with these values already exists".into(),
+            ));
+        }
+        self.data.import_batches.push(batch.clone());
+        Ok(())
+    }
+
+    async fn find_import_batch(
+        &mut self,
+        id: ImportBatchId,
+    ) -> Result<Option<ImportBatch>, AppError> {
+        Ok(self
+            .data
+            .import_batches
+            .iter()
+            .find(|batch| batch.id == id)
+            .cloned())
+    }
+
+    async fn list_import_batches(
+        &mut self,
+        workspace: WorkspaceId,
+    ) -> Result<Vec<ImportBatch>, AppError> {
+        let mut batches: Vec<ImportBatch> = self
+            .data
+            .import_batches
+            .iter()
+            .filter(|batch| batch.workspace_id == workspace)
+            .cloned()
+            .collect();
+        batches.sort_by_key(|batch| std::cmp::Reverse((batch.created_at, batch.id.0)));
+        Ok(batches)
+    }
+
+    async fn mark_import_committed(
+        &mut self,
+        id: ImportBatchId,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let batch = self
+            .data
+            .import_batches
+            .iter_mut()
+            .find(|batch| batch.id == id && batch.status == ImportBatchStatus::Previewed)
+            .ok_or_else(|| AppError::Conflict("import has already been committed".into()))?;
+        batch.status = ImportBatchStatus::Committed;
+        batch.committed_at = Some(at);
+        Ok(())
+    }
+
+    async fn mark_import_failed(&mut self, id: ImportBatchId) -> Result<(), AppError> {
+        let batch = self
+            .data
+            .import_batches
+            .iter_mut()
+            .find(|batch| batch.id == id && batch.status == ImportBatchStatus::Previewed)
+            .ok_or_else(|| AppError::NotFound("import".into()))?;
+        batch.status = ImportBatchStatus::Failed;
         Ok(())
     }
 }

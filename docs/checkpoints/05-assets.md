@@ -1,5 +1,8 @@
 # Checkpoint 05: Asset handover vault
 
+> Slice 05b extends the vault with auditable CSV/JSON imports; see
+> [05b: Auditable asset CSV import](05b-asset-imports.md).
+
 Date: 2026-12-31.
 Branch: `feat/slice-05-assets`, from `main` at `ddc5aa7`.
 

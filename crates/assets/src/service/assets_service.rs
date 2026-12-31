@@ -3,8 +3,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use propty_core::{
-    AppError, AssetDocumentId, AssetId, AssetSourceType, AssetStatus, DocumentCategory, ProjectId,
-    ProjectStatus, Role, UserId, WorkspaceId,
+    AppError, AssetDocumentId, AssetId, AssetSourceType, AssetStatus, DocumentCategory,
+    ImportBatchId, ImportBatchStatus, ProjectId, ProjectStatus, Role, UserId, WorkspaceId,
 };
 use uuid::Uuid;
 
@@ -104,6 +104,23 @@ impl AssetsService {
         }
     }
 
+    async fn import_access(
+        &self,
+        workspace: WorkspaceId,
+        caller: UserId,
+    ) -> Result<bool, AppError> {
+        let access = self
+            .access
+            .workspace_access(workspace, caller)
+            .await?
+            .ok_or_else(|| AppError::NotFound("workspace".into()))?;
+        match access {
+            WorkspaceAccess::Admin => Ok(true),
+            WorkspaceAccess::Scoped { roles, .. } if roles.contains(&Role::Client) => Ok(false),
+            WorkspaceAccess::Scoped { .. } => Err(AppError::Forbidden),
+        }
+    }
+
     async fn asset_with_access(
         &self,
         tx: &mut dyn Transaction,
@@ -196,6 +213,7 @@ impl AssetsUseCases for AssetsService {
             bedrooms: request.bedrooms,
             bathrooms: request.bathrooms,
             status: AssetStatus::Active,
+            import_batch_id: None,
             created_by_user_id: caller,
             handed_over_at: Some(now),
             created_at: now,
@@ -255,6 +273,7 @@ impl AssetsUseCases for AssetsService {
             bedrooms: request.bedrooms,
             bathrooms: request.bathrooms,
             status: request.status.unwrap_or(AssetStatus::Active),
+            import_batch_id: None,
             created_by_user_id: caller,
             handed_over_at: None,
             created_at: now,
@@ -486,6 +505,184 @@ impl AssetsUseCases for AssetsService {
         let asset = tx.find_asset_by_source_project(project).await?;
         tx.commit().await?;
         Ok(asset.map(|asset| asset.id))
+    }
+
+    async fn dry_run_import(
+        &self,
+        caller: UserId,
+        request: DryRunImport,
+    ) -> Result<ImportReport, AppError> {
+        self.import_access(request.workspace, caller).await?;
+        check_import_file(&request.bytes)?;
+        let format = detect_format(&request.file_name, request.content_type.as_deref());
+        let preview = parse_import(format, &request.bytes)?;
+        let batch_id = ImportBatchId(Uuid::new_v4());
+        let now = Utc::now();
+        let storage_key = format!(
+            "workspaces/{}/imports/{}.{}",
+            request.workspace.0,
+            batch_id.0,
+            format.as_str()
+        );
+        let batch = ImportBatch {
+            id: batch_id,
+            workspace_id: request.workspace,
+            uploaded_by_user_id: caller,
+            format,
+            original_file_name: sanitize_import_file_name(&request.file_name),
+            storage_key: storage_key.clone(),
+            file_size_bytes: request.bytes.len() as i64,
+            total_rows: preview.total_rows,
+            valid_count: preview.valid_count(),
+            failed_count: preview.errors.len(),
+            status: ImportBatchStatus::Previewed,
+            created_at: now,
+            committed_at: None,
+        };
+        self.storage.put(&storage_key, &request.bytes).await?;
+        let mut tx = self.transactor.begin().await?;
+        if let Err(error) = tx.create_import_batch(&batch).await {
+            if let Err(delete_error) = self.storage.delete(&storage_key).await {
+                tracing::warn!(key = %storage_key, error = ?delete_error, "an orphaned import file stayed in storage");
+            }
+            return Err(error);
+        }
+        if let Err(error) = tx.commit().await {
+            if let Err(delete_error) = self.storage.delete(&storage_key).await {
+                tracing::warn!(key = %storage_key, error = ?delete_error, "an orphaned import file stayed in storage");
+            }
+            return Err(error);
+        }
+        Ok(ImportReport {
+            batch,
+            errors: preview.errors,
+        })
+    }
+
+    async fn commit_import(
+        &self,
+        caller: UserId,
+        request: CommitImport,
+    ) -> Result<ImportReport, AppError> {
+        self.import_access(request.workspace, caller).await?;
+        let mut tx = self.transactor.begin().await?;
+        let batch = tx
+            .find_import_batch(request.batch)
+            .await?
+            .filter(|batch| batch.workspace_id == request.workspace)
+            .ok_or_else(|| AppError::NotFound("import".into()))?;
+        tx.commit().await?;
+        match batch.status {
+            ImportBatchStatus::Previewed => {}
+            ImportBatchStatus::Committed => {
+                return Err(AppError::Conflict(
+                    "import has already been committed".into(),
+                ));
+            }
+            ImportBatchStatus::Failed => {
+                return Err(AppError::Conflict("import failed".into()));
+            }
+        }
+        let Some(bytes) = self.storage.get(&batch.storage_key).await? else {
+            let mut failed = self.transactor.begin().await?;
+            let _ = failed.mark_import_failed(batch.id).await;
+            let _ = failed.commit().await;
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "import {} has no file at {}",
+                batch.id.0,
+                batch.storage_key
+            )));
+        };
+        let preview = match parse_import(batch.format, &bytes) {
+            Ok(preview) => preview,
+            Err(error) => {
+                let mut failed = self.transactor.begin().await?;
+                let _ = failed.mark_import_failed(batch.id).await;
+                let _ = failed.commit().await;
+                return Err(error);
+            }
+        };
+        if !preview.errors.is_empty() && !request.skip_invalid {
+            return Err(AppError::Validation(format!(
+                "import has {} invalid row(s); use skip_invalid=true to import the valid rows",
+                preview.errors.len()
+            )));
+        }
+        let now = Utc::now();
+        let mut tx = self.transactor.begin().await?;
+        let current = tx
+            .find_import_batch(batch.id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("import".into()))?;
+        if current.status != ImportBatchStatus::Previewed {
+            return Err(AppError::Conflict(
+                "import has already been committed".into(),
+            ));
+        }
+        for row in &preview.rows {
+            let asset = Asset {
+                id: AssetId(Uuid::new_v4()),
+                workspace_id: batch.workspace_id,
+                source_type: AssetSourceType::ExternalDirect,
+                source_project_id: None,
+                name: row.name.clone(),
+                asset_type: row.asset_type,
+                location: row.location.clone(),
+                size: row.size,
+                bedrooms: row.bedrooms,
+                bathrooms: row.bathrooms,
+                status: row.status,
+                import_batch_id: Some(batch.id),
+                created_by_user_id: caller,
+                handed_over_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            tx.create_asset(&asset).await?;
+        }
+        tx.mark_import_committed(batch.id, now).await?;
+        tx.commit().await?;
+        let mut committed = batch;
+        committed.status = ImportBatchStatus::Committed;
+        committed.committed_at = Some(now);
+        Ok(ImportReport {
+            batch: committed,
+            errors: preview.errors,
+        })
+    }
+
+    async fn list_imports(
+        &self,
+        caller: UserId,
+        workspace: WorkspaceId,
+    ) -> Result<Vec<ImportBatch>, AppError> {
+        self.import_access(workspace, caller).await?;
+        let mut tx = self.transactor.begin().await?;
+        let batches = tx.list_import_batches(workspace).await?;
+        tx.commit().await?;
+        Ok(batches)
+    }
+
+    async fn download_import(
+        &self,
+        caller: UserId,
+        batch: ImportBatchId,
+    ) -> Result<ImportBatchDownload, AppError> {
+        let mut tx = self.transactor.begin().await?;
+        let batch = tx
+            .find_import_batch(batch)
+            .await?
+            .ok_or_else(|| AppError::NotFound("import".into()))?;
+        tx.commit().await?;
+        self.import_access(batch.workspace_id, caller).await?;
+        let Some(bytes) = self.storage.get(&batch.storage_key).await? else {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "import {} has no file at {}",
+                batch.id.0,
+                batch.storage_key
+            )));
+        };
+        Ok(ImportBatchDownload { batch, bytes })
     }
 }
 
@@ -1376,6 +1573,183 @@ mod tests {
             500
         );
         assert!(broken.store.snapshot().documents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_dry_run_commit_and_storage_bytes_are_auditable() {
+        let world = world();
+        let csv = b"name,asset_type,location,size,bedrooms,bathrooms\nVilla,residential,Lekki,120.5,3,2\nBad,house,,,,\n";
+        let report = world
+            .service
+            .dry_run_import(
+                world.admin,
+                DryRunImport {
+                    workspace: world.workspace,
+                    file_name: "properties.csv".into(),
+                    content_type: Some("text/csv".into()),
+                    bytes: csv.to_vec(),
+                },
+            )
+            .await
+            .expect("dry run");
+        assert_eq!(report.batch.status, ImportBatchStatus::Previewed);
+        assert_eq!(report.batch.total_rows, 2);
+        assert_eq!(report.batch.valid_count, 1);
+        assert_eq!(report.batch.failed_count, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].row, 3);
+        let expected_key = format!(
+            "workspaces/{}/imports/{}.csv",
+            world.workspace.0, report.batch.id.0
+        );
+        assert_eq!(report.batch.storage_key, expected_key);
+        assert_eq!(
+            world.storage.0.lock().unwrap().get(&expected_key),
+            Some(&csv.to_vec())
+        );
+        let loaded = world
+            .service
+            .download_import(world.admin, report.batch.id)
+            .await
+            .expect("download");
+        assert_eq!(loaded.bytes, csv);
+        assert_eq!(loaded.batch.original_file_name, "properties.csv");
+        let listed = world
+            .service
+            .list_imports(world.admin, world.workspace)
+            .await
+            .expect("history");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, report.batch.id);
+
+        let error = world
+            .service
+            .commit_import(
+                world.admin,
+                CommitImport {
+                    workspace: world.workspace,
+                    batch: report.batch.id,
+                    skip_invalid: false,
+                },
+            )
+            .await
+            .expect_err("invalid rows need skip");
+        assert_eq!(error.parts().0, 400);
+        assert!(world.store.snapshot().assets.is_empty());
+
+        let committed = world
+            .service
+            .commit_import(
+                world.admin,
+                CommitImport {
+                    workspace: world.workspace,
+                    batch: report.batch.id,
+                    skip_invalid: true,
+                },
+            )
+            .await
+            .expect("commit");
+        assert_eq!(committed.batch.status, ImportBatchStatus::Committed);
+        assert!(committed.batch.committed_at.is_some());
+        let assets = world.store.snapshot().assets;
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].name, "Villa");
+        assert_eq!(assets[0].source_type, AssetSourceType::ExternalDirect);
+        assert_eq!(assets[0].import_batch_id, Some(report.batch.id));
+        assert_eq!(assets[0].created_by_user_id, world.admin);
+        assert_eq!(assets[0].bedrooms, Some(3));
+
+        let error = world
+            .service
+            .commit_import(
+                world.admin,
+                CommitImport {
+                    workspace: world.workspace,
+                    batch: report.batch.id,
+                    skip_invalid: true,
+                },
+            )
+            .await
+            .expect_err("double commit");
+        assert_eq!(
+            error.parts(),
+            (409, "conflict", "import has already been committed".into())
+        );
+
+        let error = world
+            .service
+            .dry_run_import(
+                world.admin,
+                DryRunImport {
+                    workspace: world.workspace,
+                    file_name: "bad.csv".into(),
+                    content_type: None,
+                    bytes: b"not_a_header\n1\n".to_vec(),
+                },
+            )
+            .await
+            .expect_err("missing required header");
+        assert_eq!(error.parts().0, 400);
+        assert_eq!(world.store.snapshot().import_batches.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn import_access_is_owner_or_client_only() {
+        let world = world();
+        let csv = b"name,asset_type\nVilla,residential\n";
+        let request = || DryRunImport {
+            workspace: world.workspace,
+            file_name: "p.csv".into(),
+            content_type: None,
+            bytes: csv.to_vec(),
+        };
+        world
+            .access
+            .workspace_role(world.workspace, world.client, Role::Client);
+        world
+            .access
+            .workspace_role(world.workspace, world.manager, Role::PropertyManager);
+        world
+            .access
+            .workspace_role(world.workspace, world.tenant, Role::Tenant);
+        let report = world
+            .service
+            .dry_run_import(world.client, request())
+            .await
+            .expect("client import");
+        for caller in [world.manager, world.tenant] {
+            assert_eq!(
+                world
+                    .service
+                    .dry_run_import(caller, request())
+                    .await
+                    .expect_err("forbidden")
+                    .parts()
+                    .1,
+                "forbidden"
+            );
+            assert_eq!(
+                world
+                    .service
+                    .list_imports(caller, world.workspace)
+                    .await
+                    .expect_err("forbidden")
+                    .parts()
+                    .1,
+                "forbidden"
+            );
+        }
+        assert_eq!(
+            world
+                .service
+                .dry_run_import(world.outsider, request())
+                .await
+                .expect_err("outsider")
+                .parts()
+                .2,
+            "workspace not found"
+        );
+        let _ = report;
     }
 
     #[tokio::test]

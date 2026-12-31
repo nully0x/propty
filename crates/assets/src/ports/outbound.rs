@@ -1,11 +1,12 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use propty_core::{
-    AppError, AssetDocumentId, AssetId, DocumentCategory, ProjectId, ProjectStatus, Role, UserId,
-    WorkspaceId,
+    AppError, AssetDocumentId, AssetId, DocumentCategory, ImportBatchId, ProjectId, ProjectStatus,
+    Role, UserId, WorkspaceId,
 };
 pub use propty_storage::StoragePort;
 
-use crate::domain::{Asset, AssetDocument};
+use crate::domain::{Asset, AssetDocument, ImportBatch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceAccess {
@@ -119,11 +120,30 @@ pub trait DocumentRepository: Send + Sync {
 }
 
 #[async_trait]
+pub trait ImportBatchRepository: Send + Sync {
+    async fn create_import_batch(&mut self, batch: &ImportBatch) -> Result<(), AppError>;
+    async fn find_import_batch(
+        &mut self,
+        id: ImportBatchId,
+    ) -> Result<Option<ImportBatch>, AppError>;
+    async fn list_import_batches(
+        &mut self,
+        workspace: WorkspaceId,
+    ) -> Result<Vec<ImportBatch>, AppError>;
+    async fn mark_import_committed(
+        &mut self,
+        id: ImportBatchId,
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn mark_import_failed(&mut self, id: ImportBatchId) -> Result<(), AppError>;
+}
+
+#[async_trait]
 pub trait Transactor: Send + Sync {
     async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
 }
 
 #[async_trait]
-pub trait Transaction: AssetRepository + DocumentRepository + Send {
+pub trait Transaction: AssetRepository + DocumentRepository + ImportBatchRepository + Send {
     async fn commit(self: Box<Self>) -> Result<(), AppError>;
 }

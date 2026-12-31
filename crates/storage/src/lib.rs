@@ -17,20 +17,25 @@ pub trait StoragePort: Send + Sync {
     async fn delete(&self, key: &str) -> Result<(), AppError>;
 }
 
-/// A key is a plain name: ASCII letters, digits, and hyphens, at most 128
-/// of them. Both adapters enforce it.
+/// A key is a relative path of safe object segments: ASCII letters, digits,
+/// hyphens, underscores, and dots, up to 128 bytes per segment and 512 in
+/// total. Both adapters enforce it; a slash separates segments.
 fn check_key(key: &str) -> Result<(), AppError> {
-    let Some(first) = key.as_bytes().first() else {
-        return Err(not_plain(key));
-    };
-    let plain = first.is_ascii_alphanumeric()
-        && key.len() <= 128
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-    if plain { Ok(()) } else { Err(not_plain(key)) }
+    let valid = !key.is_empty()
+        && key.len() <= 512
+        && key.split('/').all(|segment| {
+            let Some(first) = segment.as_bytes().first() else {
+                return false;
+            };
+            first.is_ascii_alphanumeric()
+                && segment.len() <= 128
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        });
+    if valid { Ok(()) } else { Err(not_plain(key)) }
 }
 
 fn not_plain(key: &str) -> AppError {
-    AppError::Internal(anyhow!("a storage key is a plain name, not {key:?}"))
+    AppError::Internal(anyhow!("a storage key is a safe object key, not {key:?}"))
 }

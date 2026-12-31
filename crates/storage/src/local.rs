@@ -120,7 +120,9 @@ mod tests {
             ".",
             "..",
             "../x",
-            "a/b",
+            "a//b",
+            "a/b/..",
+            "a/b/.",
             "a\\b",
             "/etc/passwd",
             "x y",
@@ -128,7 +130,6 @@ mod tests {
             "é",
             "-",
             "C:\\x",
-            "a.b",
             "a:b",
             &"a".repeat(129),
             "..\\..\\x",
@@ -169,6 +170,28 @@ mod tests {
                 .expect("a plain name is accepted");
         }
         assert_eq!(std::fs::read_dir(&root).expect("root").count(), good.len());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn nested_object_keys_round_trip_and_traversal_is_refused() {
+        let (disk, root) = disk();
+        let key = "workspaces/0190c2a0-7c1e-4b1e-9f3a-2b6f1e0c9d11/imports/0190c2a0-7c1e-4b1e-9f3a-2b6f1e0c9d11.csv";
+        disk.put(key, b"name,asset_type\n").await.expect("put");
+        assert_eq!(
+            disk.get(key).await.expect("get"),
+            Some(b"name,asset_type\n".to_vec())
+        );
+        assert_eq!(
+            disk.get("workspaces/x/../x")
+                .await
+                .expect_err("traversal")
+                .parts()
+                .0,
+            500
+        );
+        disk.delete(key).await.expect("delete");
+        assert_eq!(disk.get(key).await.expect("gone"), None);
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -1,10 +1,10 @@
 use chrono::{NaiveDate, Utc};
 use propty_assets::adapters::postgres::Postgres;
-use propty_assets::domain::{Asset, AssetDocument};
+use propty_assets::domain::{Asset, AssetDocument, ImportBatch};
 use propty_assets::ports::outbound::Transactor;
 use propty_core::{
-    AssetDocumentId, AssetId, AssetSourceType, AssetStatus, AssetType, DocumentCategory, ProjectId,
-    UserId, WorkspaceId,
+    AssetDocumentId, AssetId, AssetSourceType, AssetStatus, AssetType, DocumentCategory,
+    ImportBatchId, ImportBatchStatus, ImportFormat, ProjectId, UserId, WorkspaceId,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -66,6 +66,7 @@ async fn assets_round_trip_and_a_project_hands_over_once(pool: PgPool) {
         bedrooms: Some(4),
         bathrooms: Some(3),
         status: AssetStatus::Active,
+        import_batch_id: None,
         created_by_user_id: user,
         handed_over_at: Some(now()),
         created_at: now(),
@@ -121,6 +122,7 @@ async fn assets_round_trip_and_a_project_hands_over_once(pool: PgPool) {
         bedrooms: None,
         bathrooms: None,
         status: AssetStatus::Vacant,
+        import_batch_id: None,
         created_by_user_id: user,
         handed_over_at: None,
         created_at: now(),
@@ -177,6 +179,7 @@ async fn documents_round_trip_filter_and_delete(pool: PgPool) {
         bedrooms: None,
         bathrooms: None,
         status: AssetStatus::Active,
+        import_batch_id: None,
         created_by_user_id: user,
         handed_over_at: None,
         created_at: now(),
@@ -228,5 +231,98 @@ async fn documents_round_trip_filter_and_delete(pool: PgPool) {
     assert_eq!(manuals[0].id, manual.id);
     tx.delete_document(deed.id).await.expect("delete");
     assert_eq!(tx.find_document(deed.id).await.expect("find"), None);
+    tx.commit().await.expect("commit");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn import_batches_round_trip_and_assets_reference_their_batch(pool: PgPool) {
+    let (user, workspace, _) = seed(&pool).await;
+    let postgres = Postgres::new(pool);
+    let batch = ImportBatch {
+        id: ImportBatchId(Uuid::new_v4()),
+        workspace_id: workspace,
+        uploaded_by_user_id: user,
+        format: ImportFormat::Csv,
+        original_file_name: "assets.csv".into(),
+        storage_key: format!("workspaces/{}/imports/{}.csv", workspace.0, Uuid::new_v4()),
+        file_size_bytes: 42,
+        total_rows: 2,
+        valid_count: 1,
+        failed_count: 1,
+        status: ImportBatchStatus::Previewed,
+        created_at: now(),
+        committed_at: None,
+    };
+    let mut tx = postgres.begin().await.expect("begin");
+    tx.create_import_batch(&batch).await.expect("create batch");
+    tx.commit().await.expect("commit");
+
+    let mut tx = postgres.begin().await.expect("begin");
+    let listed = tx
+        .list_import_batches(workspace)
+        .await
+        .expect("list batches");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0], batch);
+    assert_eq!(
+        tx.find_import_batch(batch.id)
+            .await
+            .expect("find")
+            .expect("found"),
+        batch
+    );
+    assert_eq!(
+        tx.find_import_batch(ImportBatchId(Uuid::new_v4()))
+            .await
+            .expect("missing"),
+        None
+    );
+    let committed_at = now();
+    tx.mark_import_committed(batch.id, committed_at)
+        .await
+        .expect("commit batch");
+    let error = tx
+        .mark_import_committed(batch.id, committed_at)
+        .await
+        .expect_err("already committed");
+    assert_eq!(
+        error.parts(),
+        (409, "conflict", "import has already been committed".into())
+    );
+    let stored = tx
+        .find_import_batch(batch.id)
+        .await
+        .expect("find")
+        .expect("found");
+    assert_eq!(stored.status, ImportBatchStatus::Committed);
+    assert_eq!(stored.committed_at, Some(committed_at));
+
+    let asset = Asset {
+        id: AssetId(Uuid::new_v4()),
+        workspace_id: workspace,
+        source_type: AssetSourceType::ExternalDirect,
+        source_project_id: None,
+        name: "Imported".into(),
+        asset_type: AssetType::Residential,
+        location: None,
+        size: None,
+        bedrooms: None,
+        bathrooms: None,
+        status: AssetStatus::Active,
+        import_batch_id: Some(batch.id),
+        created_by_user_id: user,
+        handed_over_at: None,
+        created_at: now(),
+        updated_at: now(),
+    };
+    tx.create_asset(&asset).await.expect("imported asset");
+    tx.commit().await.expect("commit");
+    let mut tx = postgres.begin().await.expect("begin");
+    let found = tx
+        .find_asset(asset.id)
+        .await
+        .expect("find asset")
+        .expect("found");
+    assert_eq!(found.import_batch_id, Some(batch.id));
     tx.commit().await.expect("commit");
 }

@@ -1,9 +1,12 @@
 use chrono::{DateTime, NaiveDate, Utc};
-use propty_core::{AssetSourceType, AssetStatus, AssetType, DocumentCategory};
+use propty_core::{
+    AssetSourceType, AssetStatus, AssetType, DocumentCategory, ImportBatchStatus, ImportFormat,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use crate::domain::{Asset, AssetDocument, expiry_warning};
+use crate::domain::{Asset, AssetDocument, ImportBatch, expiry_warning};
+use crate::ports::inbound::ImportReport;
 
 #[derive(Default, Deserialize)]
 pub struct HandoverRequest {
@@ -78,6 +81,7 @@ pub struct AssetResponse {
     pub bedrooms: Option<i32>,
     pub bathrooms: Option<i32>,
     pub status: AssetStatus,
+    pub import_batch_id: Option<Uuid>,
     pub created_by_user_id: Uuid,
     pub handed_over_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -98,6 +102,7 @@ impl From<Asset> for AssetResponse {
             bedrooms: asset.bedrooms,
             bathrooms: asset.bathrooms,
             status: asset.status,
+            import_batch_id: asset.import_batch_id.map(|id| id.0),
             created_by_user_id: asset.created_by_user_id.0,
             handed_over_at: asset.handed_over_at,
             created_at: asset.created_at,
@@ -149,4 +154,78 @@ impl From<AssetDocument> for AssetDocumentResponse {
 #[derive(Serialize)]
 pub struct ProjectAssetResponse {
     pub asset_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+pub struct ImportErrorResponse {
+    pub row: usize,
+    pub message: String,
+}
+
+#[derive(Serialize)]
+pub struct ImportBatchResponse {
+    pub id: Uuid,
+    pub batch_id: Uuid,
+    pub workspace_id: Uuid,
+    pub uploaded_by_user_id: Uuid,
+    pub format: ImportFormat,
+    pub original_file_name: String,
+    pub file_size_bytes: i64,
+    pub total_rows: usize,
+    pub valid_count: usize,
+    pub failed_count: usize,
+    pub status: ImportBatchStatus,
+    pub created_at: DateTime<Utc>,
+    pub committed_at: Option<DateTime<Utc>>,
+    pub download_url: String,
+}
+
+impl From<ImportBatch> for ImportBatchResponse {
+    fn from(batch: ImportBatch) -> Self {
+        ImportBatchResponse {
+            id: batch.id.0,
+            batch_id: batch.id.0,
+            workspace_id: batch.workspace_id.0,
+            uploaded_by_user_id: batch.uploaded_by_user_id.0,
+            format: batch.format,
+            original_file_name: batch.original_file_name,
+            file_size_bytes: batch.file_size_bytes,
+            total_rows: batch.total_rows,
+            valid_count: batch.valid_count,
+            failed_count: batch.failed_count,
+            status: batch.status,
+            created_at: batch.created_at,
+            committed_at: batch.committed_at,
+            download_url: format!("/api/v1/assets/imports/{}/download", batch.id.0),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ImportReportResponse {
+    #[serde(flatten)]
+    pub batch: ImportBatchResponse,
+    pub errors: Vec<ImportErrorResponse>,
+}
+
+impl From<ImportReport> for ImportReportResponse {
+    fn from(report: ImportReport) -> Self {
+        ImportReportResponse {
+            batch: report.batch.into(),
+            errors: report
+                .errors
+                .into_iter()
+                .map(|error| ImportErrorResponse {
+                    row: error.row,
+                    message: error.message,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CommitImportQuery {
+    #[serde(default)]
+    pub skip_invalid: bool,
 }

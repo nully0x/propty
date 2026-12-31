@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use propty_core::{
-    AppError, AssetId, AssetSourceType, AssetStatus, AssetType, ProjectId, UserId, WorkspaceId,
+    AppError, AssetId, AssetSourceType, AssetStatus, AssetType, ImportBatchId, ProjectId, UserId,
+    WorkspaceId,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +17,7 @@ pub struct Asset {
     pub bedrooms: Option<i32>,
     pub bathrooms: Option<i32>,
     pub status: AssetStatus,
+    pub import_batch_id: Option<ImportBatchId>,
     pub created_by_user_id: UserId,
     pub handed_over_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use propty_core::{
-    AppError, AssetDocumentId, AssetId, AssetStatus, AssetType, DocumentCategory, ProjectId,
-    UserId, WorkspaceId,
+    AppError, AssetDocumentId, AssetId, AssetStatus, AssetType, DocumentCategory, ImportBatchId,
+    ProjectId, UserId, WorkspaceId,
 };
 
-use crate::domain::{Asset, AssetDocument};
+use crate::domain::{Asset, AssetDocument, ImportBatch, ImportRowError};
 
 pub struct HandoverProject {
     pub project: ProjectId,
@@ -57,6 +57,31 @@ pub struct UploadDocument {
 #[derive(Debug)]
 pub struct DocumentDownload {
     pub document: AssetDocument,
+    pub bytes: Vec<u8>,
+}
+
+pub struct DryRunImport {
+    pub workspace: WorkspaceId,
+    pub file_name: String,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+pub struct CommitImport {
+    pub workspace: WorkspaceId,
+    pub batch: ImportBatchId,
+    pub skip_invalid: bool,
+}
+
+#[derive(Debug)]
+pub struct ImportReport {
+    pub batch: ImportBatch,
+    pub errors: Vec<ImportRowError>,
+}
+
+#[derive(Debug)]
+pub struct ImportBatchDownload {
+    pub batch: ImportBatch,
     pub bytes: Vec<u8>,
 }
 
@@ -117,4 +142,24 @@ pub trait AssetsUseCases: Send + Sync {
         caller: UserId,
         project: ProjectId,
     ) -> Result<Option<AssetId>, AppError>;
+    async fn dry_run_import(
+        &self,
+        caller: UserId,
+        request: DryRunImport,
+    ) -> Result<ImportReport, AppError>;
+    async fn commit_import(
+        &self,
+        caller: UserId,
+        request: CommitImport,
+    ) -> Result<ImportReport, AppError>;
+    async fn list_imports(
+        &self,
+        caller: UserId,
+        workspace: WorkspaceId,
+    ) -> Result<Vec<ImportBatch>, AppError>;
+    async fn download_import(
+        &self,
+        caller: UserId,
+        batch: ImportBatchId,
+    ) -> Result<ImportBatchDownload, AppError>;
 }

@@ -24,5 +24,6 @@ ids!(
     TransactionEventId,
     AssetId,
     AssetDocumentId,
+    ImportBatchId,
     LeaseId,
 );

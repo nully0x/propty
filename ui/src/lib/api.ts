@@ -216,6 +216,7 @@ export interface Asset {
   bedrooms: number | null;
   bathrooms: number | null;
   status: AssetStatus;
+  importBatchId: string | null;
   createdByUserId: string;
   handedOverAt: string | null;
   createdAt: string;
@@ -256,6 +257,35 @@ export interface AssetDocument {
   uploadedByUserId: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type ImportFormat = 'csv' | 'json';
+export type ImportBatchStatus = 'previewed' | 'committed' | 'failed';
+
+export interface ImportRowError {
+  row: number;
+  message: string;
+}
+
+export interface ImportBatch {
+  id: string;
+  batchId: string;
+  workspaceId: string;
+  uploadedByUserId: string;
+  format: ImportFormat;
+  originalFileName: string;
+  fileSizeBytes: number;
+  totalRows: number;
+  validCount: number;
+  failedCount: number;
+  status: ImportBatchStatus;
+  createdAt: string;
+  committedAt: string | null;
+  downloadUrl: string;
+}
+
+export interface ImportReport extends ImportBatch {
+  errors: ImportRowError[];
 }
 
 export interface NewVaultDocument {
@@ -546,6 +576,7 @@ function parseAsset(value: unknown): Asset {
     bedrooms: nullableInteger(a.bedrooms),
     bathrooms: nullableInteger(a.bathrooms),
     status: oneOf(a.status, assetStatuses),
+    importBatchId: nullableText(a.import_batch_id),
     createdByUserId: text(a.created_by_user_id),
     handedOverAt: nullableText(a.handed_over_at),
     createdAt: text(a.created_at),
@@ -621,6 +652,40 @@ function parseUpdate(value: unknown): ProgressUpdate {
 function parsePage(value: unknown): UpdatePage {
   const page = record(value);
   return { items: list(page.items).map(parseUpdate), nextCursor: nullableText(page.next_cursor) };
+}
+
+const importFormats: readonly ImportFormat[] = ['csv', 'json'];
+const importStatuses: readonly ImportBatchStatus[] = ['previewed', 'committed', 'failed'];
+
+function parseImportBatch(value: unknown): ImportBatch {
+  const b = record(value);
+  return {
+    id: text(b.id),
+    batchId: text(b.batch_id),
+    workspaceId: text(b.workspace_id),
+    uploadedByUserId: text(b.uploaded_by_user_id),
+    format: oneOf(b.format, importFormats),
+    originalFileName: text(b.original_file_name),
+    fileSizeBytes: integer(b.file_size_bytes),
+    totalRows: integer(b.total_rows),
+    validCount: integer(b.valid_count),
+    failedCount: integer(b.failed_count),
+    status: oneOf(b.status, importStatuses),
+    createdAt: text(b.created_at),
+    committedAt: nullableText(b.committed_at),
+    downloadUrl: text(b.download_url),
+  };
+}
+
+function parseImportReport(value: unknown): ImportReport {
+  const report = record(value);
+  return {
+    ...parseImportBatch(report),
+    errors: list(report.errors).map((item) => {
+      const error = record(item);
+      return { row: integer(error.row), message: text(error.message) };
+    }),
+  };
 }
 
 const transactionStatuses: readonly TransactionStatus[] = ['pending', 'verified', 'disputed', 'voided'];
@@ -1119,6 +1184,31 @@ export const api = {
 
     async deleteDocument(documentId: string): Promise<void> {
       await request(ASSETS, `/documents/${documentId}`, send('DELETE'), () => undefined);
+    },
+
+    importAssets(workspaceId: string, file: File): Promise<ImportReport> {
+      const form = new FormData();
+      form.append('file', file);
+      return call(`${ASSETS}/workspaces/${workspaceId}/import`, { method: 'POST', body: form }).then(parseImportReport);
+    },
+
+    commitImport(workspaceId: string, batchId: string, skipInvalid = false): Promise<ImportReport> {
+      const query = `?skip_invalid=${skipInvalid ? 'true' : 'false'}`;
+      return request(
+        ASSETS,
+        `/workspaces/${workspaceId}/import/${batchId}/commit${query}`,
+        send('POST'),
+        parseImportReport,
+      );
+    },
+
+    listImports(workspaceId: string): Promise<ImportBatch[]> {
+      return request(
+        ASSETS,
+        `/workspaces/${workspaceId}/imports`,
+        send('GET'),
+        (body) => list(body).map(parseImportBatch),
+      );
     },
   },
 };

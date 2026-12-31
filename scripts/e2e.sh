@@ -521,6 +521,75 @@ ROUTES
     || { echo "FAIL a logged-out session must get 401: $out"; failures=$((failures + 1)); }
 }
 
+asset_import() {
+  local stamp="$(date +%s%N)" password='correct horse battery staple'
+  local owner_email="e2e-import-$stamp@example.com" other_email="e2e-import-other-$stamp@example.com"
+  local idapi="$base/api/v1/identity" api="$base/api/v1/assets"
+  local out code body token workspace batch csv empty
+  csv=$(mktemp --suffix=.csv); empty=$(mktemp)
+
+  printf 'name,asset_type,location,size,bedrooms,bathrooms\nImport One,residential,Lekki,100,2,1\nBad,house,,,,\n' > "$csv"
+  out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$owner_email\",\"password\":\"$password\",\"full_name\":\"E2E Import Owner\",\"workspace_name\":\"Import Homes\",\"starting_role\":\"client\"}" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); token=$(json_field "$body" token)
+  workspace=$(json_field "$(grep -oE '"memberships":\[.*' <<<"$body" | head -1)" workspace_id)
+  if [ "$code" != "201" ] || [ -z "$token" ] || [ -z "$workspace" ]; then
+    echo "FAIL import register ($code): $body"; failures=$((failures + 1)); rm -f "$csv" "$empty"; return
+  fi
+
+  out=$(curl -sS -X POST "$api/workspaces/$workspace/import" -H "authorization: Bearer $token" \
+    -F "file=@$csv;filename=assets.csv;type=text/csv" -w '\n%{http_code}')
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out"); batch=$(json_field "$body" batch_id)
+  if [ "$code" != "201" ] || [ -z "$batch" ] || [[ "$body" != *'"format":"csv"'* || "$body" != *'"status":"previewed"'* || "$body" != *'"total_rows":2'* || "$body" != *'"valid_count":1'* || "$body" != *'"failed_count":1'* || "$body" != *'"row":3'* || "$body" == *storage_key* ]]; then
+    echo "FAIL import dry run ($code): $body"; failures=$((failures + 1)); rm -f "$csv" "$empty"; return
+  fi
+  echo "ok   POST /assets/workspaces/$workspace/import -> 201 previewed batch with row errors"
+
+  out=$(curl -sS -D "$empty" -o "$csv.downloaded" -w '%{http_code} %{content_type}' -H "authorization: Bearer $token" "$api/imports/$batch/download")
+  if [ "$out" != "200 text/csv" ] || ! cmp -s "$csv" "$csv.downloaded" || ! grep -qi 'attachment; filename="assets.csv"' "$empty"; then
+    echo "FAIL import download: $out"; failures=$((failures + 1))
+  else
+    echo "ok   GET /assets/imports/$batch/download -> 200 text/csv, the exact stored bytes"
+  fi
+  rm -f "$csv.downloaded"
+
+  out=$(authed POST "$api/workspaces/$workspace/import/$batch/commit" "$token")
+  [[ "$(tail -1 <<<"$out")" == "400" && "$(head -n -1 <<<"$out")" == *'skip_invalid=true'* ]] \
+    && echo "ok   committing invalid rows without skip_invalid -> 400" \
+    || { echo "FAIL import commit without skip: $out"; failures=$((failures + 1)); }
+  out=$(authed POST "$api/workspaces/$workspace/import/$batch/commit?skip_invalid=true" "$token")
+  code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"status":"committed"'* || "$body" != *'"committed_at":"2'* || "$body" != *'"valid_count":1'* ]]; then
+    echo "FAIL import commit ($code): $body"; failures=$((failures + 1)); rm -f "$csv" "$empty"; return
+  fi
+  echo "ok   POST /assets/workspaces/$workspace/import/$batch/commit?skip_invalid=true -> 200 committed"
+
+  out=$(authed GET "$api/workspaces/$workspace" "$token"); body=$(head -n -1 <<<"$out")
+  if [ "$(grep -oE '"import_batch_id":"'$batch'"' <<<"$body" | wc -l)" -eq 1 ] && [[ "$body" == *'"name":"Import One"'* && "$body" == *'"source_type":"external_direct"'* ]]; then
+    echo "ok   imported asset is stamped with import_batch_id and linked to the batch"
+  else
+    echo "FAIL imported asset body: $body"; failures=$((failures + 1))
+  fi
+  out=$(authed GET "$api/workspaces/$workspace/imports" "$token"); code=$(tail -1 <<<"$out"); body=$(head -n -1 <<<"$out")
+  if [ "$code" != "200" ] || [[ "$body" != *'"batch_id":"'$batch'"'* || "$body" != *'"status":"committed"'* || "$body" != *'"original_file_name":"assets.csv"'* ]]; then
+    echo "FAIL import history ($code): $body"; failures=$((failures + 1))
+  else
+    echo "ok   GET /assets/workspaces/$workspace/imports lists the committed batch"
+  fi
+  out=$(authed POST "$api/workspaces/$workspace/import/$batch/commit?skip_invalid=true" "$token")
+  [[ "$(tail -1 <<<"$out")" == "409" && "$(head -n -1 <<<"$out")" == *'import has already been committed'* ]] \
+    && echo "ok   committing the same batch again -> 409" \
+    || { echo "FAIL double import commit: $out"; failures=$((failures + 1)); }
+
+  out=$(curl -sS -X POST "$idapi/register" -H 'content-type: application/json' \
+    -d "{\"email\":\"$other_email\",\"password\":\"$password\",\"full_name\":\"Other\",\"workspace_name\":\"Other\",\"starting_role\":\"developer\"}" -w '\n%{http_code}')
+  local other_token; other_token=$(json_field "$(head -n -1 <<<"$out")" token)
+  out=$(authed GET "$api/workspaces/$workspace/imports" "$other_token")
+  [[ "$(tail -1 <<<"$out")" == "404" ]] && echo "ok   import history from a non-member -> 404" \
+    || { echo "FAIL import non-member: $out"; failures=$((failures + 1)); }
+  rm -f "$csv" "$empty"
+}
+
 assets() {
   local stamp="$(date +%s%N)" password='correct horse battery staple'
   local owner_email="e2e-assets-owner-$stamp@example.com" client_email="e2e-assets-client-$stamp@example.com" tenant_email="e2e-assets-tenant-$stamp@example.com"
@@ -811,6 +880,7 @@ client_owner
 projects
 ledger
 assets
+asset_import
 
 if [ $failures -ne 0 ]; then
   echo "$failures check(s) failed"

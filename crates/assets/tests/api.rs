@@ -423,6 +423,22 @@ async fn every_assets_route_requires_a_session() {
         ("GET", format!("/{asset}/documents"), None),
         ("DELETE", format!("/documents/{document}"), None),
         ("GET", format!("/documents/{document}/download"), None),
+        (
+            "POST",
+            format!("/workspaces/{}/import", app.workspace.0),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            format!("/workspaces/{}/import/{document}/commit", app.workspace.0),
+            None,
+        ),
+        (
+            "GET",
+            format!("/workspaces/{}/imports", app.workspace.0),
+            None,
+        ),
+        ("GET", format!("/imports/{document}/download"), None),
     ];
     for (method, path, body) in routes {
         let (status, _, response) = send(&app, method, &path, body, None).await;
@@ -849,4 +865,187 @@ async fn document_upload_rejects_bad_files_and_oversized_bodies() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+}
+
+fn file_multipart(file_name: &str, content_type: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let boundary = "propty";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+// AssetResponse gained import_batch_id; keep the auth route test's dummy JSON shape irrelevant.
+#[tokio::test]
+async fn csv_import_previews_commits_lists_downloads_and_is_idempotent() {
+    let app = app();
+    let owner = member(&app, Role::WorkspaceAdmin);
+    let csv = b"name,asset_type,location,size,bedrooms,bathrooms\nVilla,residential,Lekki,120.5,3,2\nBad,house,,,,\n";
+    let (ct, body) = file_multipart("properties.csv", "text/csv", csv);
+    let (status, _, raw) = send_bytes(
+        &app,
+        "POST",
+        &format!("/workspaces/{}/import", app.workspace.0),
+        body,
+        &ct,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    let report: Value = serde_json::from_slice(&raw).expect("report");
+    let batch_id = report["batch_id"].as_str().expect("batch id").to_owned();
+    assert_eq!(report["format"], "csv");
+    assert_eq!(report["status"], "previewed");
+    assert_eq!(report["total_rows"], 2);
+    assert_eq!(report["valid_count"], 1);
+    assert_eq!(report["failed_count"], 1);
+    assert_eq!(report["errors"][0]["row"], 3);
+    assert_eq!(report["original_file_name"], "properties.csv");
+    assert!(report["download_url"].is_string());
+    assert!(report["committed_at"].is_null());
+
+    let (status, headers, bytes) = send_bytes(
+        &app,
+        "GET",
+        &format!("/imports/{batch_id}/download"),
+        Vec::new(),
+        "application/json",
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, csv);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/csv")
+    );
+    assert!(
+        headers
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .expect("disposition")
+            .contains("properties.csv")
+    );
+
+    let (status, _, response) = send(
+        &app,
+        "POST",
+        &format!("/workspaces/{}/import/{batch_id}/commit", app.workspace.0),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skip_invalid=true")
+    );
+
+    let (status, _, committed) = send(
+        &app,
+        "POST",
+        &format!(
+            "/workspaces/{}/import/{batch_id}/commit?skip_invalid=true",
+            app.workspace.0
+        ),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["status"], "committed");
+    assert!(committed["committed_at"].is_string());
+    assert_eq!(committed["valid_count"], 1);
+    assert_eq!(committed["failed_count"], 1);
+
+    let (status, _, response) = send(
+        &app,
+        "POST",
+        &format!(
+            "/workspaces/{}/import/{batch_id}/commit?skip_invalid=true",
+            app.workspace.0
+        ),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "import has already been committed"
+    );
+
+    let (status, _, assets) = send(
+        &app,
+        "GET",
+        &format!("/workspaces/{}", app.workspace.0),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assets}");
+    let assets = assets.as_array().expect("assets");
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0]["name"], "Villa");
+    assert_eq!(assets[0]["source_type"], "external_direct");
+    assert_eq!(assets[0]["import_batch_id"], batch_id);
+    assert_eq!(assets[0]["bedrooms"], 3);
+
+    let (status, _, history) = send(
+        &app,
+        "GET",
+        &format!("/workspaces/{}/imports", app.workspace.0),
+        None,
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let history = history.as_array().expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["batch_id"], batch_id);
+    assert_eq!(history[0]["status"], "committed");
+    assert_eq!(
+        history[0]["uploaded_by_user_id"],
+        user_of_uuid(&app, &owner)
+    );
+
+    let tenant = asset_member(
+        &app,
+        AssetId(Uuid::parse_str(assets[0]["id"].as_str().unwrap()).unwrap()),
+        Role::Tenant,
+    );
+    let (status, _, response) = send(
+        &app,
+        "GET",
+        &format!("/workspaces/{}/imports", app.workspace.0),
+        None,
+        Some(&tenant),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    let (status, _, response) = send(
+        &app,
+        "GET",
+        &format!("/imports/{batch_id}/download"),
+        None,
+        Some(&stranger(&app)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+}
+
+fn user_of_uuid(app: &App, token: &str) -> String {
+    app.sessions.0.lock().unwrap()[token].0.to_string()
 }

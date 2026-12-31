@@ -14,5 +14,6 @@
   - [04: Budget rollup and audit pack](checkpoints/04-budget-audit.md)
   - [MVP: Scoped access](checkpoints/mvp-scoped-access.md)
   - [05: Asset handover vault](checkpoints/05-assets.md)
+  - [05b: Auditable asset CSV import](checkpoints/05b-asset-imports.md)
 
 The [README](../README.md) covers how to configure, run, and verify the project.

@@ -39,6 +39,11 @@ sees only their invited projects and no **New project** button.
 The new-project form uses a currency select (NGN default, then USD, GBP,
 EUR, GHS, KES, ZAR). Currency is read-only on the project edit form.
 
+The Assets portfolio has **Import CSV** for workspace owners and clients:
+it previews row counts and row errors from the stored upload, can commit
+with invalid rows skipped when requested, and lists import history with a
+download link to the original file.
+
 Completed projects show **Hand Over to Asset Vault** on Overview when the
 caller can hand over; after handover the button becomes a **View in Asset
 Vault** link. The asset portfolio uses cards with status and source badges

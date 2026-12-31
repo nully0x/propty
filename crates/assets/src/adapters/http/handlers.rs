@@ -6,8 +6,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use propty_core::{
-    AppError, AssetDocumentId, AssetId, AssetStatus, AssetType, DocumentCategory, ProjectId,
-    WorkspaceId,
+    AppError, AssetDocumentId, AssetId, AssetStatus, AssetType, DocumentCategory, ImportBatchId,
+    ProjectId, WorkspaceId,
 };
 use propty_http::Rejection;
 use serde::de::DeserializeOwned;
@@ -18,8 +18,8 @@ use crate::adapters::http::dto::*;
 use crate::adapters::http::extractors::{CurrentUser, Json, Path, Query};
 use crate::domain::{MAX_FILE_SIZE_BYTES, check_document_file};
 use crate::ports::inbound::{
-    AssetsUseCases, CreateExternalAsset, DocumentUpload, HandoverProject, UpdateAsset,
-    UploadDocument,
+    AssetsUseCases, CommitImport, CreateExternalAsset, DocumentUpload, DryRunImport,
+    HandoverProject, UpdateAsset, UploadDocument,
 };
 
 type Assets = Arc<dyn AssetsUseCases>;
@@ -28,6 +28,8 @@ const JSON_BODY_LIMIT: usize = 1024 * 1024;
 const JSON_PART_LIMIT: usize = 64 * 1024;
 const FIELD_LIMIT: usize = 4096;
 pub(crate) const DOCUMENT_BODY_LIMIT: usize = MAX_FILE_SIZE_BYTES + 128 * 1024;
+const MAX_IMPORT_FILE_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const IMPORT_BODY_LIMIT: usize = MAX_IMPORT_FILE_BYTES + 128 * 1024;
 
 fn parse_asset_type(text: &str) -> Result<AssetType, AppError> {
     text.parse().map_err(|_| {
@@ -429,6 +431,141 @@ pub async fn download_document(
             (
                 header::HeaderName::from_static("content-security-policy"),
                 HeaderValue::from_static("default-src 'none'; sandbox"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+        ],
+        download.bytes,
+    )
+        .into_response())
+}
+
+fn import_multipart_error(error: axum::extract::multipart::MultipartError) -> AppError {
+    match error.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => AppError::PayloadTooLarge("file is above 10 MiB".into()),
+        StatusCode::BAD_REQUEST => {
+            tracing::warn!(reason = %error.body_text(), "a malformed multipart body");
+            AppError::validation("file", "a file part")
+        }
+        _ => AppError::Internal(anyhow::Error::new(error)),
+    }
+}
+
+async fn read_import_file(field: Field<'_>) -> Result<Vec<u8>, Rejection> {
+    let mut bytes = Vec::new();
+    {
+        let mut field = std::pin::pin!(field);
+        while let Some(chunk) = field.next().await {
+            let chunk = chunk.map_err(import_multipart_error)?;
+            if bytes.len() + chunk.len() > MAX_IMPORT_FILE_BYTES {
+                return Err(AppError::PayloadTooLarge("file is above 10 MiB".into()).into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    Ok(bytes)
+}
+
+pub async fn import_assets(
+    current: CurrentUser,
+    State(assets): State<Assets>,
+    Path(workspace): Path<Uuid>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<ImportReportResponse>), Rejection> {
+    let field = multipart
+        .next_field()
+        .await
+        .map_err(import_multipart_error)?
+        .ok_or_else(|| AppError::validation("file", "a file part"))?;
+    if field.name() != Some("file") {
+        return Err(AppError::validation("file", "a file part named file").into());
+    }
+    let Some(file_name) = field.file_name().map(str::to_owned) else {
+        return Err(AppError::validation("file", "a file part").into());
+    };
+    let content_type = field.content_type().map(str::to_owned);
+    let bytes = read_import_file(field).await?;
+    if multipart
+        .next_field()
+        .await
+        .map_err(import_multipart_error)?
+        .is_some()
+    {
+        return Err(AppError::validation("file", "the only part of the request").into());
+    }
+    let report = assets
+        .dry_run_import(
+            current.user_id,
+            DryRunImport {
+                workspace: WorkspaceId(workspace),
+                file_name,
+                content_type,
+                bytes,
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(report.into())))
+}
+
+pub async fn commit_import(
+    current: CurrentUser,
+    State(assets): State<Assets>,
+    Path((workspace, batch)): Path<(Uuid, Uuid)>,
+    Query(query): Query<CommitImportQuery>,
+) -> Result<Json<ImportReportResponse>, Rejection> {
+    let report = assets
+        .commit_import(
+            current.user_id,
+            CommitImport {
+                workspace: WorkspaceId(workspace),
+                batch: ImportBatchId(batch),
+                skip_invalid: query.skip_invalid,
+            },
+        )
+        .await?;
+    Ok(Json(report.into()))
+}
+
+pub async fn list_imports(
+    current: CurrentUser,
+    State(assets): State<Assets>,
+    Path(workspace): Path<Uuid>,
+) -> Result<Json<Vec<ImportBatchResponse>>, Rejection> {
+    let batches = assets
+        .list_imports(current.user_id, WorkspaceId(workspace))
+        .await?;
+    Ok(Json(batches.into_iter().map(Into::into).collect()))
+}
+
+pub async fn download_import(
+    current: CurrentUser,
+    State(assets): State<Assets>,
+    Path(batch): Path<Uuid>,
+) -> Result<Response, Rejection> {
+    let download = assets
+        .download_import(current.user_id, ImportBatchId(batch))
+        .await?;
+    let content_type = if download.batch.format == propty_core::ImportFormat::Csv {
+        "text/csv"
+    } else {
+        "application/json"
+    };
+    let content_type = HeaderValue::from_static(content_type);
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"",
+        header_file_name(&download.batch.original_file_name)
+    ))
+    .expect("an ASCII name in quotes is a valid header value");
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disposition),
+            (
+                header::HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
             ),
             (
                 header::CACHE_CONTROL,

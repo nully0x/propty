@@ -1031,6 +1031,114 @@ shape as the budget summary endpoint, including the milestone breakdown.
 | 409 | `conflict` | the rollup has a currency mismatch |
 
 
+## Assets
+
+Every path below is under `/assets` and needs a session. Workspace owners
+see all assets in their workspace; other members see only assets named by
+their ASSET-scoped membership. Project-scoped developers can initiate a
+handover for a completed project but do not get vault access without an
+asset membership.
+
+| Method | Path | Caller | Result |
+| --- | --- | --- | --- |
+| POST | `/handover/{project_id}` | workspace owner, project developer/client | 201, the handover asset |
+| POST | `/workspaces/{workspace_id}/external` | workspace owner or client | 201, the external asset |
+| GET | `/workspaces/{workspace_id}` | workspace member | 200, accessible assets |
+| GET | `/projects/{project_id}/asset` | project owner/staff or asset member | 200 `{"asset_id": uuid \| null}` |
+| GET | `/{asset_id}` | allowed asset role | 200, asset |
+| PATCH | `/{asset_id}` | workspace owner or asset client | 200, updated asset |
+| POST | `/{asset_id}/documents` | workspace owner, asset client, asset property manager | 201, vault document |
+| GET | `/{asset_id}/documents?category=` | allowed asset role | 200, visible documents |
+| DELETE | `/documents/{document_id}` | workspace owner or asset client | 204 |
+| GET | `/documents/{document_id}/download` | allowed asset role | 200, document bytes |
+
+Asset types are `residential`, `commercial`, `mixed_use`, `land`, `unit`.
+Statuses are `active`, `vacant`, `occupied`, `maintenance`, `archived`.
+Sources are `project_handover` and `external_direct`. Document categories are
+`blueprint`, `warranty`, `manual`, `title_deed`, `compliance_cert`,
+`handover_report`, and `other`.
+
+An asset response:
+
+```json
+{
+  "id": "uuid",
+  "workspace_id": "uuid",
+  "source_type": "project_handover",
+  "source_project_id": "uuid",
+  "name": "Lekki Villa",
+  "asset_type": "residential",
+  "location": "Plot 7, Lekki",
+  "size": 240.5,
+  "bedrooms": 4,
+  "bathrooms": 3,
+  "status": "active",
+  "created_by_user_id": "uuid",
+  "handed_over_at": "2026-03-01T10:00:00Z",
+  "created_at": "2026-03-01T10:00:00Z",
+  "updated_at": "2026-03-01T10:00:00Z"
+}
+```
+
+`POST /handover/{project_id}` accepts `{}` or optional `asset_type`, `location`
+(`address` is accepted as an alias), `size`, `bedrooms`, and `bathrooms`. The
+project must be `completed`; a project can be handed over once. Handover
+automatically grants `client` project members an ASSET-scoped `client`
+membership. Double handover answers 409 `conflict` with `Project has already
+been handed over`.
+
+`POST /workspaces/{workspace_id}/external` accepts `name`, `asset_type`, and
+optional `location`, `size`, `bedrooms`, `bathrooms`, and `status`; it sets
+`source_type = external_direct` and `source_project_id = null`. A non-admin
+client caller receives an ASSET-scoped client membership.
+
+`PATCH /{asset_id}` accepts any of `name`, `asset_type`, `location`, `size`,
+`bedrooms`, `bathrooms`, and `status`; nullable fields can be cleared with
+`null`.
+
+### Upload a vault document
+
+Send `multipart/form-data` with a `document` JSON part and one `file` part
+(alternatively send `title`, `category`, `expires_at`, `visible_to_tenant`
+as plain parts plus the file):
+
+```bash
+curl -i -X POST -H 'authorization: Bearer $OWNER' \
+  localhost:4000/api/v1/assets/$ASSET/documents \
+  -F 'document={"title":"Manual","category":"manual","visible_to_tenant":true};type=application/json' \
+  -F 'file=@manual.pdf;type=application/pdf'
+```
+
+Allowed file types are `application/pdf`, `image/jpeg`, `image/png`, and
+`image/webp`; the bytes must carry the signature; the maximum size is 25 MiB.
+The response is a document with `id`, `asset_id`, `title`, `category`,
+`expires_at`, `expiry_warning`, `visible_to_tenant`, `file_name`,
+`content_type`, `file_size_bytes`, `download_url`, `uploaded_by_user_id`, and
+timestamps. `storage_key` is never on the wire.
+
+Property managers may upload and read only operational categories (`manual`,
+`warranty`, `compliance_cert`). Tenants can list and download only documents
+with `visible_to_tenant = true`, and cannot upload or delete. A title deed
+hidden from tenants answers 403 on download.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 201 | | created |
+| 400 | `bad_request` | invalid fields, category, MIME type/signature, or multipart shape |
+| 401 | `unauthorized` | no session |
+| 403 | `forbidden` | caller is outside the asset scope, a tenant uploads/deletes, or a manager uses a non-operational category |
+| 404 | `not_found` | asset/document missing, or caller is not a workspace member |
+| 409 | `conflict` | duplicate handover, incomplete project handover, or invalid state |
+| 413 | `payload_too_large` | document file is above 25 MiB |
+
+### Download a vault document
+
+`GET /documents/{document_id}/download` streams the stored bytes after the
+same role/visibility check. Images are `inline`; PDFs are `attachment`. The
+response sets `X-Content-Type-Options: nosniff`,
+`Content-Security-Policy: default-src 'none'; sandbox`, and
+`Cache-Control: private, no-store`.
+
 ## Walkthrough
 
 ```bash

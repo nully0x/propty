@@ -23,5 +23,6 @@ ids!(
     TransactionId,
     TransactionEventId,
     AssetId,
+    AssetDocumentId,
     LeaseId,
 );

@@ -12,6 +12,7 @@ propty-core = { path = "crates/core" }
 propty-identity = { path = "crates/identity" }
 propty-projects = { path = "crates/projects" }
 propty-ledger = { path = "crates/ledger" }
+propty-assets = { path = "crates/assets" }
 propty-storage = { path = "crates/storage" }
 propty-http = { path = "crates/http" }
 

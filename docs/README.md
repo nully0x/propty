@@ -13,5 +13,6 @@
   - [03: Two-way payment ledger](checkpoints/03-ledger.md)
   - [04: Budget rollup and audit pack](checkpoints/04-budget-audit.md)
   - [MVP: Scoped access](checkpoints/mvp-scoped-access.md)
+  - [05: Asset handover vault](checkpoints/05-assets.md)
 
 The [README](../README.md) covers how to configure, run, and verify the project.

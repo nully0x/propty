@@ -40,6 +40,12 @@ pub trait WorkspaceRepository: Send + Sync {
         scope: Scope,
     ) -> Result<bool, AppError>;
     async fn add_membership(&mut self, membership: &Membership) -> Result<(), AppError>;
+    async fn scope_members(
+        &mut self,
+        workspace: WorkspaceId,
+        role: Role,
+        scope: Scope,
+    ) -> Result<Vec<UserId>, AppError>;
 }
 
 #[async_trait]

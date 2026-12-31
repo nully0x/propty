@@ -157,6 +157,24 @@ impl WorkspaceRepository for Tx {
         }))
     }
 
+    async fn scope_members(
+        &mut self,
+        workspace: WorkspaceId,
+        role: Role,
+        scope: Scope,
+    ) -> Result<Vec<UserId>, AppError> {
+        let mut users: Vec<UserId> = self
+            .lock()
+            .memberships
+            .iter()
+            .filter(|m| m.workspace_id == workspace && m.role == role && m.scope == scope)
+            .map(|m| m.user_id)
+            .collect();
+        users.sort_by_key(|id| id.0);
+        users.dedup();
+        Ok(users)
+    }
+
     async fn add_membership(&mut self, membership: &Membership) -> Result<(), AppError> {
         let mut data = self.lock();
         let duplicate = data.memberships.iter().any(|m| {

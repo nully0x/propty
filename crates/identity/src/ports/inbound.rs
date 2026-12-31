@@ -88,4 +88,17 @@ pub trait IdentityUseCases: Send + Sync {
         caller: Option<UserId>,
         request: Accept,
     ) -> Result<SignedIn, AppError>;
+    async fn grant_scope_membership(
+        &self,
+        workspace: WorkspaceId,
+        user: UserId,
+        role: Role,
+        scope: Scope,
+    ) -> Result<(), AppError>;
+    async fn list_scope_members(
+        &self,
+        workspace: WorkspaceId,
+        role: Role,
+        scope: Scope,
+    ) -> Result<Vec<UserId>, AppError>;
 }

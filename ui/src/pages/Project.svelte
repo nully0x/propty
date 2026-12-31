@@ -113,6 +113,8 @@
   let summary = $state<BudgetSummary | null>(null);
   let includeVoided = $state(false);
   let exporting = $state(false);
+  let handedOverAssetId = $state<string | null>(null);
+  let handingOver = $state(false);
 
   let pendingInvites = $state<Invitation[]>([]);
   let inviteEmail = $state('');
@@ -141,15 +143,17 @@
   async function load() {
     error = null;
     try {
-      const [detail, list, page] = await Promise.all([
+      const [detail, list, page, assetId] = await Promise.all([
         api.projects.getProject(projectId),
         api.projects.listMilestones(projectId),
         api.projects.listUpdates(projectId, query()),
+        api.assets.projectAssetId(projectId).catch(() => null),
       ]);
       project = detail;
       milestones = list;
       items = page.items;
       nextCursor = page.nextCursor;
+      handedOverAssetId = assetId;
       if (canManageProjects(projectRoles(session.memberships, detail.workspaceId, projectId))) {
         await refreshBudget();
       }
@@ -280,7 +284,23 @@
   async function reloadDetail() {
     project = await api.projects.getProject(projectId);
     milestones = await api.projects.listMilestones(projectId);
+    handedOverAssetId = await api.assets.projectAssetId(projectId).catch(() => null);
     if (canLedger) await refreshBudget();
+  }
+
+  async function handoverAsset() {
+    handingOver = true;
+    error = null;
+    notice = null;
+    try {
+      const asset = await api.assets.handoverProject(projectId);
+      handedOverAssetId = asset.id;
+      notice = 'Project handed over to the asset vault.';
+    } catch (caught) {
+      error = failure(caught, 'The project was not handed over.');
+    } finally {
+      handingOver = false;
+    }
   }
 
   function startEditing() {
@@ -887,6 +907,17 @@
           </Field>
           <Button type="submit" disabled={busy || nextStatus === project.status}>Change status</Button>
         </form>
+      {/if}
+      {#if project.status === 'completed'}
+        <div class="divider"></div>
+        <div class="row">
+          <p class="muted">This completed project can be handed over to the permanent asset vault.</p>
+          {#if handedOverAssetId}
+            <a class="btn btn-secondary" href="/assets/{handedOverAssetId}" data-nav>View in Asset Vault</a>
+          {:else if canManageProject}
+            <Button variant="primary" disabled={handingOver} onclick={handoverAsset}>Hand Over to Asset Vault</Button>
+          {/if}
+        </div>
       {/if}
     </section>
     <section class="card">

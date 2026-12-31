@@ -130,7 +130,7 @@ the install works on Node 24 (`nix develop`) and on Node 25.
 
 ```bash
 just verify        # fmt, clippy, cargo test, svelte-check, vitest
-just e2e           # routing, identity, projects, ledger, and budget audit flows, against a running server on :4000
+just e2e           # identity, projects, ledger, budget audit, and asset vault flows against a running server on :4000
 ```
 
 The identity, projects, and ledger tests need a Postgres server. They read
@@ -160,6 +160,7 @@ crates/core/       ids, types, AppError. No framework imports.
 crates/identity/   Slice 01: auth, workspaces, roles, scoped invitations
 crates/projects/   Slice 02: projects, milestones, progress updates with media
 crates/ledger/     Slice 03: two-way payment ledger; Slice 04: budget rollup and audit-pack data
+crates/assets/     Slice 05: asset handover vault, external properties, vault documents
 crates/storage/    the shared storage port with LocalDisk and S3 adapters
 crates/http/       the shared HTTP contract: error body, extractors, session token
 crates/server/     the binary: config, state, pool and migrations, wiring, static assets

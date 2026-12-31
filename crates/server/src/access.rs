@@ -1,8 +1,15 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use propty_assets::ports::inbound::AssetDirectory;
+use propty_assets::ports::outbound::{
+    AssetAccess as AssetsAssetAccess, MembershipGrantPort as AssetsMembershipGrantPort,
+    ProjectAccess as AssetsProjectAccess, ProjectHandoverData,
+    ProjectHandoverPort as AssetsProjectHandoverPort, SessionResolver as AssetsSessionResolver,
+    WorkspaceAccess as AssetsWorkspaceAccess, WorkspaceAccessPort as AssetsWorkspaceAccessPort,
+};
 use propty_core::{
-    AppError, MilestoneId, ProjectId, Role, ScopeId, ScopeType, UserId, WorkspaceId,
+    AppError, AssetId, MilestoneId, ProjectId, Role, ScopeId, ScopeType, UserId, WorkspaceId,
 };
 use propty_identity::IdentityUseCases;
 use propty_identity::domain::Scope;
@@ -64,6 +71,23 @@ impl IdentityAccess {
                 && membership.scope.scope_id == Some(ScopeId(project.0))
                 && matches!(membership.role, Role::Developer | Role::Client)
                 && !roles.contains(&membership.role)
+            {
+                roles.push(membership.role);
+            }
+        }
+        (admin, roles)
+    }
+
+    fn asset_roles(memberships: &[MembershipView], asset: AssetId) -> (bool, Vec<Role>) {
+        let admin = Self::is_admin(memberships);
+        let mut roles = Vec::new();
+        for membership in memberships {
+            if membership.scope.scope_type == ScopeType::Asset
+                && membership.scope.scope_id == Some(ScopeId(asset.0))
+                && matches!(
+                    membership.role,
+                    Role::Client | Role::PropertyManager | Role::Tenant
+                )
             {
                 roles.push(membership.role);
             }
@@ -156,6 +180,118 @@ impl LedgerSessionResolver for IdentityAccess {
     }
 }
 
+#[async_trait]
+impl AssetsWorkspaceAccessPort for IdentityAccess {
+    async fn workspace_access(
+        &self,
+        workspace: WorkspaceId,
+        user: UserId,
+    ) -> Result<Option<AssetsWorkspaceAccess>, AppError> {
+        let Some(memberships) = self.workspace_memberships(workspace, user).await? else {
+            return Ok(None);
+        };
+        if Self::is_admin(&memberships) {
+            return Ok(Some(AssetsWorkspaceAccess::Admin));
+        }
+        let roles: Vec<Role> = memberships.iter().map(|m| m.role).collect();
+        let mut asset_ids: Vec<AssetId> = memberships
+            .iter()
+            .filter(|m| {
+                m.scope.scope_type == ScopeType::Asset
+                    && matches!(m.role, Role::Client | Role::PropertyManager | Role::Tenant)
+            })
+            .filter_map(|m| m.scope.scope_id.map(|id| AssetId(id.0)))
+            .collect();
+        asset_ids.sort_by_key(|id| id.0);
+        asset_ids.dedup();
+        Ok(Some(AssetsWorkspaceAccess::Scoped { roles, asset_ids }))
+    }
+
+    async fn project_access(
+        &self,
+        workspace: WorkspaceId,
+        project: ProjectId,
+        user: UserId,
+    ) -> Result<Option<AssetsProjectAccess>, AppError> {
+        let Some(memberships) = self.workspace_memberships(workspace, user).await? else {
+            return Ok(None);
+        };
+        let (admin, roles) = Self::project_roles(&memberships, project);
+        Ok(Some(AssetsProjectAccess { admin, roles }))
+    }
+
+    async fn asset_access(
+        &self,
+        workspace: WorkspaceId,
+        asset: AssetId,
+        user: UserId,
+    ) -> Result<Option<AssetsAssetAccess>, AppError> {
+        let Some(memberships) = self.workspace_memberships(workspace, user).await? else {
+            return Ok(None);
+        };
+        let (admin, roles) = Self::asset_roles(&memberships, asset);
+        Ok(Some(AssetsAssetAccess { admin, roles }))
+    }
+}
+
+#[async_trait]
+impl AssetsMembershipGrantPort for IdentityAccess {
+    async fn grant_asset_client(
+        &self,
+        workspace: WorkspaceId,
+        asset: AssetId,
+        user: UserId,
+    ) -> Result<(), AppError> {
+        self.0
+            .grant_scope_membership(
+                workspace,
+                user,
+                Role::Client,
+                Scope::asset(ScopeId(asset.0)),
+            )
+            .await
+    }
+}
+
+#[async_trait]
+impl AssetsSessionResolver for IdentityAccess {
+    async fn resolve(&self, token: &str) -> Result<Option<UserId>, AppError> {
+        self.session_user(token).await
+    }
+}
+
+/// The assets module's narrow project lookup, filled from projects and identity.
+pub struct ProjectHandoverBridge {
+    pub directory: Arc<dyn ProjectDirectory>,
+    pub identity: Arc<dyn IdentityUseCases>,
+}
+
+#[async_trait]
+impl AssetsProjectHandoverPort for ProjectHandoverBridge {
+    async fn project_for_handover(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<ProjectHandoverData>, AppError> {
+        let Some(workspace) = self.directory.project_workspace(project).await? else {
+            return Ok(None);
+        };
+        let Some(header) = self.directory.project_header(project).await? else {
+            return Ok(None);
+        };
+        let clients = self
+            .identity
+            .list_scope_members(workspace, Role::Client, Scope::project(ScopeId(project.0)))
+            .await?;
+        Ok(Some(ProjectHandoverData {
+            workspace_id: workspace,
+            name: header.name,
+            location: header.location,
+            status: header.status,
+            client_user_ids: clients,
+        }))
+    }
+}
+
 /// The ledger's narrow project lookup, filled from the projects module.
 pub struct ProjectDirectoryBridge(pub Arc<dyn ProjectDirectory>);
 
@@ -203,16 +339,20 @@ impl LedgerProjectLookupPort for ProjectDirectoryBridge {
     }
 }
 
-/// Resolves project scopes for identity invitations. Assets arrive in Slice
-/// 05, so asset scopes are carried until their directory exists.
+/// Resolves project and asset scopes for identity invitations.
 #[derive(Clone, Default)]
 pub struct ProjectScopeDirectory {
-    directory: Arc<OnceLock<Arc<dyn ProjectDirectory>>>,
+    projects: Arc<OnceLock<Arc<dyn ProjectDirectory>>>,
+    assets: Arc<OnceLock<Arc<dyn AssetDirectory>>>,
 }
 
 impl ProjectScopeDirectory {
     pub fn set(&self, directory: Arc<dyn ProjectDirectory>) {
-        let _ = self.directory.set(directory);
+        let _ = self.projects.set(directory);
+    }
+
+    pub fn set_assets(&self, directory: Arc<dyn AssetDirectory>) {
+        let _ = self.assets.set(directory);
     }
 }
 
@@ -225,12 +365,20 @@ impl ScopeDirectoryPort for ProjectScopeDirectory {
                 let Some(id) = scope.scope_id else {
                     return Ok(false);
                 };
-                let directory = self.directory.get().ok_or_else(|| {
+                let directory = self.projects.get().ok_or_else(|| {
                     AppError::Internal(anyhow::anyhow!("the project directory is not wired"))
                 })?;
                 Ok(directory.project_workspace(ProjectId(id.0)).await? == Some(workspace))
             }
-            ScopeType::Asset => Ok(scope.scope_id.is_some()),
+            ScopeType::Asset => {
+                let Some(id) = scope.scope_id else {
+                    return Ok(false);
+                };
+                let directory = self.assets.get().ok_or_else(|| {
+                    AppError::Internal(anyhow::anyhow!("the asset directory is not wired"))
+                })?;
+                Ok(directory.asset_workspace(AssetId(id.0)).await? == Some(workspace))
+            }
         }
     }
 }

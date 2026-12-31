@@ -1526,6 +1526,24 @@ dependencies = [
 [[package]]
 name = "propty-assets"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "propty-assets",
+ "propty-core",
+ "propty-http",
+ "propty-storage",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "propty-core"
@@ -1636,6 +1654,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "mime_guess",
+ "propty-assets",
  "propty-core",
  "propty-http",
  "propty-identity",

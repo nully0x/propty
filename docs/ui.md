@@ -39,6 +39,13 @@ sees only their invited projects and no **New project** button.
 The new-project form uses a currency select (NGN default, then USD, GBP,
 EUR, GHS, KES, ZAR). Currency is read-only on the project edit form.
 
+Completed projects show **Hand Over to Asset Vault** on Overview when the
+caller can hand over; after handover the button becomes a **View in Asset
+Vault** link. The asset portfolio uses cards with status and source badges
+(**From Build** / **External**). Asset detail has Overview with a link to
+the source project and its ledger, Document Vault with category/expiry/
+tenant-visibility controls, and Team & Access for asset-scoped invitations.
+
 On a project page the owner and project developer/client see **Edit
 details** and the status form. The project overview has **Invite to this
 project** with pending invitations, a role selector, and a share link; an
@@ -259,6 +266,8 @@ These are classes in `ui/src/app.css`. Use them in the markup of a page.
 | `.audit`       | the chronological event list inside a transaction drawer |
 | `.drawer-backdrop` / `.drawer` | the overlay and right-side drawer of a transaction detail |
 | `.proof-preview` | the inline receipt image inside the drawer        |
+| `.badge-active`, `.badge-vacant`, `.badge-occupied`, `.badge-maintenance`, `.badge-archived`, `.badge-source` | asset status and source badges |
+| `.vault-list` / `.vault-item` | vault documents inside an asset card |
 
 ### Audit reports
 

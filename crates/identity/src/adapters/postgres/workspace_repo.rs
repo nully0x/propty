@@ -178,6 +178,28 @@ impl WorkspaceRepository for PgTx {
         .map_err(db_error)
     }
 
+    async fn scope_members(
+        &mut self,
+        workspace: WorkspaceId,
+        role: Role,
+        scope: Scope,
+    ) -> Result<Vec<UserId>, AppError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "select user_id from memberships
+             where workspace_id = $1 and role = $2::membership_role
+               and scope_type = $3::scope_type and scope_id is not distinct from $4
+             order by user_id",
+        )
+        .bind(workspace.0)
+        .bind(role.as_str())
+        .bind(scope.scope_type.as_str())
+        .bind(scope.scope_id.map(|id| id.0))
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
+        Ok(ids.into_iter().map(UserId).collect())
+    }
+
     async fn add_membership(&mut self, membership: &Membership) -> Result<(), AppError> {
         sqlx::query(
             "insert into memberships (id, workspace_id, user_id, role, scope_type, scope_id, invited_by, created_at)

@@ -48,9 +48,12 @@
         <h2>{workspace.name}</h2>
         <p class="muted">Your role: {workspace.roles.join(' and ')}</p>
       </div>
-      {#if workspace.readsProjects}
-        <a href="/workspaces/{workspace.id}/projects" data-nav>Projects</a>
-      {/if}
+      <div class="actions">
+        {#if workspace.readsProjects}
+          <a href="/workspaces/{workspace.id}/projects" data-nav>Projects</a>
+        {/if}
+        <a href="/workspaces/{workspace.id}/assets" data-nav>Assets</a>
+      </div>
     </div>
   </section>
 {/each}

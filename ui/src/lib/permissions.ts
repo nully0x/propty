@@ -66,3 +66,51 @@ export function canManageProjects(roles: readonly Role[]): boolean {
 export function canReportProgress(roles: readonly Role[]): boolean {
   return roles.includes('developer');
 }
+
+export interface AssetAccess {
+  admin: boolean;
+  roles: Role[];
+}
+
+export function assetAccess(
+  memberships: readonly Membership[],
+  workspaceId: string,
+  assetId: string,
+): AssetAccess {
+  let admin = false;
+  const roles: Role[] = [];
+  for (const m of memberships) {
+    if (m.workspaceId !== workspaceId) continue;
+    if (m.role === 'workspace_admin' && m.scopeType === 'workspace') admin = true;
+    if (m.scopeType === 'asset' && m.scopeId === assetId && !roles.includes(m.role)) roles.push(m.role);
+  }
+  return { admin, roles };
+}
+
+export function canCreateAsset(memberships: readonly Membership[], workspaceId: string): boolean {
+  return memberships.some(
+    (m) =>
+      m.workspaceId === workspaceId &&
+      ((m.role === 'workspace_admin' && m.scopeType === 'workspace') || m.role === 'client'),
+  );
+}
+
+export function canManageAsset(access: AssetAccess): boolean {
+  return access.admin || access.roles.includes('client');
+}
+
+export function canUploadAssetDocuments(access: AssetAccess): boolean {
+  return (
+    access.admin ||
+    access.roles.includes('client') ||
+    access.roles.includes('property_manager')
+  );
+}
+
+export function canDeleteAssetDocument(access: AssetAccess): boolean {
+  return access.admin || access.roles.includes('client');
+}
+
+export function canInviteToAsset(access: AssetAccess): boolean {
+  return access.admin || access.roles.includes('client');
+}

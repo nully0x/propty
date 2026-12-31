@@ -6,6 +6,8 @@
   import { current, navigate } from './lib/router';
   import { loadSession, session, signOut } from './lib/session.svelte';
   import AcceptInvite from './pages/AcceptInvite.svelte';
+  import Asset from './pages/Asset.svelte';
+  import Assets from './pages/Assets.svelte';
   import Account from './pages/Account.svelte';
   import Home from './pages/Home.svelte';
   import Login from './pages/Login.svelte';
@@ -97,6 +99,10 @@
     <Projects workspaceId={route.workspaceId} />
   {:else if route.name === 'project'}
     <Project projectId={route.projectId} />
+  {:else if route.name === 'assets'}
+    <Assets workspaceId={route.workspaceId} />
+  {:else if route.name === 'asset'}
+    <Asset assetId={route.assetId} />
   {:else}
     <Home />
   {/if}

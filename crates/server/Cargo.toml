@@ -10,6 +10,7 @@ propty-identity.workspace = true
 propty-http.workspace = true
 propty-projects.workspace = true
 propty-ledger.workspace = true
+propty-assets.workspace = true
 propty-storage.workspace = true
 
 anyhow.workspace = true
@@ -30,6 +31,7 @@ tracing-subscriber.workspace = true
 serde_json.workspace = true
 propty-projects = { workspace = true, features = ["testing"] }
 propty-ledger = { workspace = true, features = ["testing"] }
+propty-assets = { workspace = true, features = ["testing"] }
 propty-identity = { workspace = true, features = ["testing"] }
 tower.workspace = true
 

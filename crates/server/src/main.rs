@@ -30,7 +30,7 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
-use crate::access::{IdentityAccess, ProjectDirectoryBridge};
+use crate::access::{IdentityAccess, ProjectDirectoryBridge, ProjectScopeDirectory};
 use crate::config::{Config, StorageSettings, load_env_file};
 use crate::state::AppState;
 
@@ -79,10 +79,12 @@ async fn main() -> anyhow::Result<()> {
 
     // Adapters go into the services, the services into the state, and the
     // state into the router. Nothing else in this crate knows a concrete type.
+    let scope_directory = Arc::new(ProjectScopeDirectory::default());
     let identity = Arc::new(IdentityService::new(
         Arc::new(IdentityStore::new(db.clone())),
         Arc::new(ArgonHasher),
         Arc::new(RandomTokens),
+        scope_directory.clone(),
     ));
     let access = Arc::new(IdentityAccess(identity.clone()));
     let storage: Arc<dyn StoragePort> = match storage_settings {
@@ -111,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
         storage.clone(),
     ));
     let project_directory: Arc<dyn ProjectDirectory> = projects_service.clone();
+    scope_directory.set(project_directory.clone());
     let projects: Arc<dyn propty_projects::ProjectsUseCases> = projects_service;
     let ledger = Arc::new(LedgerService::new(
         Arc::new(LedgerStore::new(db)),
@@ -194,10 +197,12 @@ mod tests {
     /// The real services over the in-memory repositories; the routing tests
     /// do not touch the database. Uploads go to `folder`.
     fn state_in(folder: std::path::PathBuf) -> AppState {
+        let scope_directory = Arc::new(ProjectScopeDirectory::default());
         let identity: Arc<dyn propty_identity::IdentityUseCases> = Arc::new(IdentityService::new(
             Arc::new(InMemory::default()),
             Arc::new(ArgonHasher),
             Arc::new(RandomTokens),
+            scope_directory.clone(),
         ));
         let projects_service = Arc::new(ProjectsService::new(
             Arc::new(ProjectMemory::default()),
@@ -205,6 +210,7 @@ mod tests {
             Arc::new(LocalDisk::new(folder.clone())),
         ));
         let directory: Arc<dyn propty_projects::ProjectDirectory> = projects_service.clone();
+        scope_directory.set(directory.clone());
         let projects: Arc<dyn propty_projects::ProjectsUseCases> = projects_service;
         let ledger: Arc<dyn propty_ledger::LedgerUseCases> = Arc::new(LedgerService::new(
             Arc::new(propty_ledger::in_memory::InMemory::default()),
@@ -586,7 +592,7 @@ mod tests {
             "POST",
             &format!("/api/v1/identity/workspaces/{workspace}/invitations"),
             Some(&dev_cookie),
-            Some(serde_json::json!({ "email": "client@example.com", "role": "client", "scope_type": "workspace" })),
+            Some(serde_json::json!({ "email": "client@example.com", "role": "client", "scope_type": "project", "scope_id": project_id })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
@@ -601,7 +607,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{accepted}");
         let client_cookie = cookie_of(&headers);
 
-        let (status, _, client_view) = json_call(
+        let (status, _, refused) = json_call(
             &app,
             "POST",
             &format!("/api/v1/projects/workspaces/{workspace}"),
@@ -612,8 +618,23 @@ mod tests {
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
-            "the client's membership is read-only: {client_view}"
+            "an invited client cannot create another project in the owner's workspace: {refused}"
         );
+        let (status, _, updated) = json_call(
+            &app,
+            "PATCH",
+            &format!("/api/v1/projects/{project_id}"),
+            Some(&client_cookie),
+            Some(serde_json::json!({ "planned_budget": "950000.00", "status": "in_progress" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the project-scoped client edits the project: {updated}"
+        );
+        assert_eq!(updated["planned_budget"], "950000.00");
+        assert_eq!(updated["status"], "in_progress");
         let (status, _, listed) = json_call(
             &app,
             "GET",
@@ -624,6 +645,19 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "and the client reads: {listed}");
         assert_eq!(listed.as_array().expect("an array").len(), 1);
+        let (status, _, refused) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/projects/{project_id}/updates"),
+            Some(&client_cookie),
+            Some(serde_json::json!({ "title": "x", "body": "y" })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "the client cannot post site progress: {refused}"
+        );
 
         let (status, headers, _) = json_call(
             &app,

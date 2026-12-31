@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { fileSizeLabel, formatDate, formatDateTime, formatMoney, milestoneStatusLabel, projectStatusLabel } from './projects';
+import {
+  currencyLabel,
+  fileSizeLabel,
+  formatDate,
+  formatDateTime,
+  formatMoney,
+  milestoneStatusLabel,
+  projectStatusLabel,
+  supportedCurrencies,
+} from './projects';
 
 describe('project formatting', () => {
   it('formats a decimal string in its currency without parsing it as a float first', () => {
@@ -31,6 +40,13 @@ describe('project formatting', () => {
     expect(milestoneStatusLabel('not_started')).toBe('Not started');
     expect(milestoneStatusLabel('in_progress')).toBe('In progress');
     expect(milestoneStatusLabel('completed')).toBe('Completed');
+  });
+
+  it('offers the supported two-decimal currencies with NGN first', () => {
+    expect([...supportedCurrencies]).toEqual(['NGN', 'USD', 'GBP', 'EUR', 'GHS', 'KES', 'ZAR']);
+    expect(currencyLabel('NGN')).toBe('NGN — Nigerian Naira');
+    expect(currencyLabel('USD')).toBe('USD — US Dollar');
+    expect(currencyLabel('EUR')).toBe('EUR — Euro');
   });
 
   it('names a file size in units a person reads', () => {

@@ -13,7 +13,9 @@ use propty_projects::in_memory::InMemory;
 use propty_projects::ports::inbound::{
     CreateProgressUpdate, CreateProject, MediaUpload, ProjectsUseCases,
 };
-use propty_projects::ports::outbound::{StoragePort, WorkspaceAccessPort};
+use propty_projects::ports::outbound::{
+    ProjectAccess, StoragePort, WorkspaceAccess, WorkspaceAccessPort,
+};
 use propty_storage::{S3, S3Settings};
 use s3::Bucket;
 use s3::creds::Credentials;
@@ -193,14 +195,56 @@ struct TestAccess(Arc<Mutex<Roles>>);
 
 #[async_trait]
 impl WorkspaceAccessPort for TestAccess {
-    async fn roles_in(&self, workspace: WorkspaceId, user: UserId) -> Result<Vec<Role>, AppError> {
-        Ok(self
+    async fn workspace_access(
+        &self,
+        workspace: WorkspaceId,
+        user: UserId,
+    ) -> Result<Option<WorkspaceAccess>, AppError> {
+        let roles = self
             .0
             .lock()
             .unwrap()
             .get(&(workspace, user))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if roles.is_empty() {
+            return Ok(None);
+        }
+        if roles.contains(&Role::WorkspaceAdmin) {
+            return Ok(Some(WorkspaceAccess::Admin));
+        }
+        Ok(Some(WorkspaceAccess::Scoped {
+            roles,
+            project_ids: Vec::new(),
+        }))
+    }
+
+    async fn project_access(
+        &self,
+        workspace: WorkspaceId,
+        _project: propty_core::ProjectId,
+        user: UserId,
+    ) -> Result<Option<ProjectAccess>, AppError> {
+        let roles = self
+            .0
+            .lock()
+            .unwrap()
+            .get(&(workspace, user))
+            .cloned()
+            .unwrap_or_default();
+        if roles.is_empty() {
+            return Ok(None);
+        }
+        if roles.contains(&Role::WorkspaceAdmin) {
+            return Ok(Some(ProjectAccess {
+                admin: true,
+                roles: vec![Role::Developer],
+            }));
+        }
+        Ok(Some(ProjectAccess {
+            admin: false,
+            roles,
+        }))
     }
 }
 
@@ -218,7 +262,7 @@ async fn the_service_stores_serves_and_deletes_media_in_s3() {
         .0
         .lock()
         .unwrap()
-        .insert((workspace, developer), vec![Role::Developer]);
+        .insert((workspace, developer), vec![Role::WorkspaceAdmin]);
     let service = ProjectsService::new(
         Arc::new(InMemory::default()),
         Arc::new(access),

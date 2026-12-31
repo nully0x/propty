@@ -1,5 +1,9 @@
 # Checkpoint 02: Projects, milestones, and site updates
 
+> Access is superseded in part by [MVP: Scoped access](mvp-scoped-access.md):
+> only the workspace owner creates projects, and invited users are scoped to
+> their project.
+
 Date: 2026-12-26.
 Branch: `feat/slice-02-projects`, from `main` at `2f38b9f`.
 Spec: the Slice 02 handoff (projects, milestones, progress updates with
@@ -61,26 +65,31 @@ bucket under the same key; `compose.yaml` runs RustFS on `:9000` for that.
 ### Endpoints
 
 See [../api.md](../api.md) for every status and body. In one line each:
-a developer creates a project in a workspace; a developer or a client lists
-the projects of a workspace and reads one; a developer changes a project and
-its status; a developer adds, changes, reorders, and completes milestones;
-a developer posts a site update, with an optional milestone, an optional
-past `recorded_at`, and up to five files in the same request; a developer or
-a client reads the feed, newest first, with a cursor; a developer uploads
-one photo or PDF to an update that exists, or deletes one; a developer or
-a client downloads an attachment.
+a developer or a client creates a project in a workspace; a developer or a
+client lists the projects of a workspace and reads one; a developer or a
+client changes a project and its status; a developer adds, changes,
+reorders, and completes milestones; a developer posts a site update, with an
+optional milestone, an optional past `recorded_at`, and up to five files in
+the same request; a developer or a client reads the feed, newest first, with
+a cursor; a developer uploads one photo or PDF to an update that exists, or
+deletes one; a developer or a client downloads an attachment.
 
 ### Roles
 
 The caller's roles in the workspace come from `WorkspaceAccessPort`, which
 `server` fills from identity's `current_context`. One role is enough.
 
-| Caller | Reads | Writes |
-| --- | --- | --- |
-| developer | yes | yes, while the project is open |
-| client | yes | no: 403 |
-| property manager, tenant | no: 403 | no: 403 |
-| not a member | no: 404 `workspace not found` | no: 404 |
+| Caller | Reads | Project create/edit/status | Milestones, updates, media |
+| --- | --- | --- | --- |
+| developer | yes | yes, while the project is open | yes, while the project is open |
+| client | yes | yes, while the project is open | no: 403 |
+| property manager, tenant | no: 403 | no: 403 | no: 403 |
+| not a member | no: 404 `workspace not found` | no: 404 | no: 404 |
+
+Both developers and clients can create a project and edit its details,
+budget, target dates, and status. Milestones, site updates, and media stay
+developer-only so the site record remains authored by the builder while a
+client who owns the project can onboard them.
 
 ### The lock
 
@@ -187,10 +196,20 @@ bytes after a restart against the same bucket, and a delete then answered
 and its dependencies; OSV reported no advisory for any of them.
 
 Audit against the handoff (2026-12-29): `PATCH /projects/{id}` now answers
-with the real milestone counts (it returned 0/0 after an edit), every write
-by a caller without write access answers 403 even when a field is invalid,
-the feed query is checked after read access, and an oversized multipart on
-either upload route answers the 413 error body. Tests pin each one.
+with the real milestone counts (it returned 0/0 after an edit), every
+reporting write by a client (or any write by a property manager or tenant)
+answers 403 even when a field is invalid, the feed query is checked after
+read access, and an oversized multipart on either upload route answers the
+413 error body. Tests pin each one.
+
+Client project creation fix (2026-12-30): both developers and clients can
+create a project and edit its details, budget, target dates, and status.
+Milestones, site updates, and media remain developer-only. Service and HTTP
+role-table tests, the e2e client flow, and a client-first browser run pin
+the boundary: a client with no developer in the workspace signed up, saw
+New project, created a project, edited the budget and target date, changed
+the status, saw no Add milestone or Post update controls, and still had
+the Ledger controls.
 
 Not run: the review by a stronger model, which this harness cannot run.
 
@@ -203,7 +222,9 @@ Not run: the review by a stronger model, which this harness cannot run.
 | `projects` has no dependency on `identity`; `server` implements `WorkspaceAccessPort` and `SessionResolver` over identity's inbound port | The handoff asks for it, and no crate reaches sideways |
 | `crates/http` holds the error contract and the extractors, shared by the two modules | Two renderers of one error body would be a seam that can drift |
 | The feed paginates by a cursor on `(recorded_at, id)` | An offset page repeats or skips rows when a backdated update lands in it |
-| Requests are authorized before their fields are checked (a body that does not parse is still 400) | The handoff says any client write is Forbidden; a non-member gets 404 before validation; a locked project answers 409 to a valid edit; the feed query is checked after read access |
+| Requests are authorized before their fields are checked (a body that does not parse is still 400) | A property manager or tenant gets 403, a non-member gets 404, and a client is refused milestone/update/media writes before validation; a client's project create/edit is validated after authorization; a locked project answers 409 to a valid edit; the feed query is checked after read access |
+| A client can create and edit the project container, but cannot report progress | A client who signs up first can set up a project and invite a developer; the developer remains the author of milestones, site updates, and media |
+| Project management and reporting have separate access capabilities | Creation and project editing use one guard; milestones, updates, and media use the developer-only reporting guard |
 | A property-scoped membership counts as a role in the workspace | No path creates one for a developer or a client today; the property link arrives in later slices |
 | One file per upload request, and the handler reads up to the limit plus one byte | The server's body limit is the backstop; the handler's own cap is what answers 413 in the error contract |
 | A multipart body that does not parse answers one fixed sentence and the parser's reason goes to the log | The client sees a sentence it can act on; the server keeps the detail |

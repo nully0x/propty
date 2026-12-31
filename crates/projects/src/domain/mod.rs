@@ -18,7 +18,7 @@ pub use progress_update::{
     check_recorded_at, decode_cursor, encode_cursor, validate_body,
     validate_title as validate_update_title,
 };
-pub use project::{Project, check_budget, check_dates, check_open};
+pub use project::{Project, check_budget, check_currency, check_dates, check_open};
 pub use project::{
     validate_description as validate_project_description, validate_location,
     validate_name as validate_project_name,

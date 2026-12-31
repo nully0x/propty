@@ -39,7 +39,7 @@
 
 <section class="card auth-card">
   <h1>Create your account</h1>
-  <p class="muted">Your account starts with one workspace. Choose the role you hold in it.</p>
+  <p class="muted">Your account starts with one personal workspace where you are the owner. Choose how you work on projects.</p>
   <Notice message={error} />
   <form onsubmit={submit}>
     <Field label="Full name">
@@ -63,7 +63,7 @@
       {/snippet}
     </Field>
     <fieldset class="choice">
-      <legend>Your role</legend>
+      <legend>I work as</legend>
       {#each roles as role (role.value)}
         <label><input type="radio" bind:group={startingRole} value={role.value} /> {role.label}</label>
       {/each}

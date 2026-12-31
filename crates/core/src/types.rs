@@ -4,6 +4,7 @@ use std::str::FromStr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    WorkspaceAdmin,
     Developer,
     Client,
     PropertyManager,
@@ -14,7 +15,8 @@ pub enum Role {
 #[serde(rename_all = "snake_case")]
 pub enum ScopeType {
     Workspace,
-    Property,
+    Project,
+    Asset,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +31,7 @@ impl fmt::Display for UnknownValue {
 impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
+            Role::WorkspaceAdmin => "workspace_admin",
             Role::Developer => "developer",
             Role::Client => "client",
             Role::PropertyManager => "property_manager",
@@ -36,7 +39,8 @@ impl Role {
         }
     }
 
-    pub const ALL: [Role; 4] = [
+    pub const ALL: [Role; 5] = [
+        Role::WorkspaceAdmin,
         Role::Developer,
         Role::Client,
         Role::PropertyManager,
@@ -48,11 +52,12 @@ impl ScopeType {
     pub fn as_str(self) -> &'static str {
         match self {
             ScopeType::Workspace => "workspace",
-            ScopeType::Property => "property",
+            ScopeType::Project => "project",
+            ScopeType::Asset => "asset",
         }
     }
 
-    pub const ALL: [ScopeType; 2] = [ScopeType::Workspace, ScopeType::Property];
+    pub const ALL: [ScopeType; 3] = [ScopeType::Workspace, ScopeType::Project, ScopeType::Asset];
 }
 
 impl FromStr for Role {
@@ -84,6 +89,18 @@ pub struct Currency([u8; 3]);
 impl Currency {
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).expect("the constructor admits ASCII letters only")
+    }
+}
+
+impl Currency {
+    pub const SUPPORTED: [&'static str; 7] = ["NGN", "USD", "GBP", "EUR", "GHS", "KES", "ZAR"];
+
+    pub fn is_supported(&self) -> bool {
+        Self::SUPPORTED.contains(&self.as_str())
+    }
+
+    pub fn supported_list() -> String {
+        Self::SUPPORTED.join(", ")
     }
 }
 

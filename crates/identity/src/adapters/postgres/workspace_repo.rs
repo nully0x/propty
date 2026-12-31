@@ -15,18 +15,22 @@ struct WorkspaceRow {
     name: String,
     slug: String,
     created_by: Uuid,
+    owner_role: String,
     created_at: DateTime<Utc>,
 }
 
-impl From<WorkspaceRow> for Workspace {
-    fn from(row: WorkspaceRow) -> Self {
-        Workspace {
+impl TryFrom<WorkspaceRow> for Workspace {
+    type Error = AppError;
+
+    fn try_from(row: WorkspaceRow) -> Result<Self, Self::Error> {
+        Ok(Workspace {
             id: WorkspaceId(row.id),
             name: row.name,
             slug: row.slug,
             created_by: UserId(row.created_by),
+            owner_role: role(&row.owner_role)?,
             created_at: row.created_at,
-        }
+        })
     }
 }
 
@@ -40,6 +44,7 @@ struct MembershipViewRow {
     name: String,
     slug: String,
     created_by: Uuid,
+    owner_role: String,
     created_at: DateTime<Utc>,
 }
 
@@ -54,6 +59,7 @@ impl TryFrom<MembershipViewRow> for MembershipView {
                 name: row.name,
                 slug: row.slug,
                 created_by: UserId(row.created_by),
+                owner_role: role(&row.owner_role)?,
                 created_at: row.created_at,
             },
             role: role(&row.role)?,
@@ -65,26 +71,30 @@ impl TryFrom<MembershipViewRow> for MembershipView {
 #[async_trait]
 impl WorkspaceRepository for PgTx {
     async fn find_workspace(&mut self, id: WorkspaceId) -> Result<Option<Workspace>, AppError> {
-        sqlx::query_as::<_, WorkspaceRow>(
-            "select id, name, slug, created_by, created_at from workspaces where id = $1",
+        let row = sqlx::query_as::<_, WorkspaceRow>(
+            "select id, name, slug, created_by, owner_role::text as owner_role, created_at from workspaces where id = $1",
         )
         .bind(id.0)
         .fetch_optional(&mut *self.tx)
         .await
-        .map_err(db_error)
-        .map(|row| row.map(Workspace::from))
+        .map_err(db_error)?;
+        row.map(TryInto::try_into).transpose()
     }
 
     async fn create_workspace(&mut self, workspace: &Workspace) -> Result<(), AppError> {
-        sqlx::query("insert into workspaces (id, name, slug, created_by, created_at) values ($1, $2, $3, $4, $5)")
-            .bind(workspace.id.0)
-            .bind(&workspace.name)
-            .bind(&workspace.slug)
-            .bind(workspace.created_by.0)
-            .bind(workspace.created_at)
-            .execute(&mut *self.tx)
-            .await
-            .map_err(db_error)?;
+        sqlx::query(
+            "insert into workspaces (id, name, slug, created_by, owner_role, created_at)
+             values ($1, $2, $3, $4, $5::membership_role, $6)",
+        )
+        .bind(workspace.id.0)
+        .bind(&workspace.name)
+        .bind(&workspace.slug)
+        .bind(workspace.created_by.0)
+        .bind(workspace.owner_role.as_str())
+        .bind(workspace.created_at)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db_error)?;
         Ok(())
     }
 
@@ -94,7 +104,7 @@ impl WorkspaceRepository for PgTx {
     ) -> Result<Vec<MembershipView>, AppError> {
         let rows: Vec<MembershipViewRow> = sqlx::query_as(
             "select m.id as membership_id, m.role::text as role, m.scope_type::text as scope_type, m.scope_id,
-                    w.id as workspace_id, w.name, w.slug, w.created_by, w.created_at
+                    w.id as workspace_id, w.name, w.slug, w.created_by, w.owner_role::text as owner_role, w.created_at
              from memberships m join workspaces w on w.id = m.workspace_id
              where m.user_id = $1
              order by w.created_at, w.slug",
@@ -131,10 +141,12 @@ impl WorkspaceRepository for PgTx {
         let texts: Vec<String> = sqlx::query_scalar(
             "select role::text as role from memberships
              where workspace_id = $1 and user_id = $2
-               and (scope_type = 'workspace' or (scope_type = 'property' and scope_id = $3))",
+               and ((scope_type = 'workspace' and scope_id is null)
+                    or (scope_type = $3::scope_type and scope_id = $4))",
         )
         .bind(workspace.0)
         .bind(user.0)
+        .bind(target.scope_type.as_str())
         .bind(target.scope_id.map(|id| id.0))
         .fetch_all(&mut *self.tx)
         .await

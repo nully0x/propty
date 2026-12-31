@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::adapters::http::dto::*;
 use crate::adapters::http::extractors::CurrentUser;
-use crate::domain::{MAX_FILE_SIZE_BYTES, MAX_FILES_PER_UPDATE, check_file_count};
+use crate::domain::{MAX_FILE_SIZE_BYTES, MAX_FILES_PER_UPDATE, check_currency, check_file_count};
 use crate::ports::inbound::ProjectsUseCases;
 use crate::ports::inbound::{
     CreateMilestone, CreateProgressUpdate, CreateProject, MediaUpload, UpdateMilestone,
@@ -52,8 +52,11 @@ fn money(text: &str, field: &str) -> Result<i64, AppError> {
 }
 
 fn currency(text: &str) -> Result<Currency, AppError> {
-    text.parse()
-        .map_err(|_| AppError::validation("currency", "three uppercase ISO 4217 letters"))
+    let parsed = text
+        .parse()
+        .map_err(|_| AppError::validation("currency", "three uppercase ISO 4217 letters"))?;
+    check_currency(&parsed)?;
+    Ok(parsed)
 }
 
 fn project_status(text: &str) -> Result<ProjectStatus, AppError> {

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use propty_core::{AppError, MembershipId, Role, ScopeId, ScopeType, UserId, WorkspaceId};
 
-/// Where a role applies: the whole workspace or one property.
+/// Where a role applies: the workspace, one project, or one asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Scope {
     pub scope_type: ScopeType,
@@ -16,15 +16,22 @@ impl Scope {
         }
     }
 
-    pub fn property(id: ScopeId) -> Self {
+    pub fn project(id: ScopeId) -> Self {
         Scope {
-            scope_type: ScopeType::Property,
+            scope_type: ScopeType::Project,
             scope_id: Some(id),
         }
     }
 
-    /// A workspace membership covers every scope in it; a property
-    /// membership covers only that property.
+    pub fn asset(id: ScopeId) -> Self {
+        Scope {
+            scope_type: ScopeType::Asset,
+            scope_id: Some(id),
+        }
+    }
+
+    /// A workspace membership covers every scope in it; a project or asset
+    /// membership covers only that exact scope.
     pub fn covers(self, target: Scope) -> bool {
         self.scope_type == ScopeType::Workspace || self == target
     }
@@ -36,6 +43,7 @@ pub struct Workspace {
     pub name: String,
     pub slug: String,
     pub created_by: UserId,
+    pub owner_role: Role,
     pub created_at: DateTime<Utc>,
 }
 
@@ -82,9 +90,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_workspace_scope_covers_everything_and_a_property_scope_itself() {
-        let a = Scope::property(ScopeId(uuid::Uuid::new_v4()));
-        let b = Scope::property(ScopeId(uuid::Uuid::new_v4()));
+    fn a_workspace_scope_covers_everything_and_a_resource_scope_itself() {
+        let a = Scope::project(ScopeId(uuid::Uuid::new_v4()));
+        let b = Scope::asset(ScopeId(uuid::Uuid::new_v4()));
         assert!(Scope::workspace().covers(a));
         assert!(Scope::workspace().covers(Scope::workspace()));
         assert!(a.covers(a));

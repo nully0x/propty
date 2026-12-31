@@ -12,5 +12,6 @@
   - [02: Projects, milestones, and site updates](checkpoints/02-projects.md)
   - [03: Two-way payment ledger](checkpoints/03-ledger.md)
   - [04: Budget rollup and audit pack](checkpoints/04-budget-audit.md)
+  - [MVP: Scoped access](checkpoints/mvp-scoped-access.md)
 
 The [README](../README.md) covers how to configure, run, and verify the project.

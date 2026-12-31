@@ -11,7 +11,8 @@ const session = {
       workspace_id: 'w1',
       workspace_name: 'Acme',
       workspace_slug: 'acme-abcd',
-      role: 'developer',
+      workspace_owner_role: 'developer',
+      role: 'workspace_admin',
       scope_type: 'workspace',
       scope_id: null,
     },
@@ -46,7 +47,8 @@ describe('api client', () => {
       workspaceId: 'w1',
       workspaceName: 'Acme',
       workspaceSlug: 'acme-abcd',
-      role: 'developer',
+      workspaceOwnerRole: 'developer',
+      role: 'workspace_admin',
       scopeType: 'workspace',
       scopeId: null,
     });
@@ -117,15 +119,15 @@ describe('api client', () => {
     expect(error.code).toBe('bad_response');
   });
 
-  it('sends scope_id only for a property scope', async () => {
+  it('sends scope_id only for a resource scope', async () => {
     const capture = { calls: [] as { url: string; init: RequestInit }[] };
     transport(201, { email: "x@y.z", ...session.memberships[0], token: "tok", status: "pending", invited_by: "u1", expires_at: "", created_at: "" }, capture);
 
-    await api.invite('w1', { email: 'x@y.z', role: 'tenant', scopeType: 'property', scopeId: 'p1' });
-    await api.invite('w1', { email: 'x@y.z', role: 'client', scopeType: 'workspace' });
+    await api.invite('w1', { email: 'x@y.z', role: 'tenant', scopeType: 'asset', scopeId: 'p1' });
+    await api.invite('w1', { email: 'x@y.z', role: 'client', scopeType: 'project', scopeId: 'p2' });
 
-    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({ email: 'x@y.z', role: 'tenant', scope_type: 'property', scope_id: 'p1' });
-    expect(JSON.parse(String(capture.calls[1].init.body))).toEqual({ email: 'x@y.z', role: 'client', scope_type: 'workspace' });
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({ email: 'x@y.z', role: 'tenant', scope_type: 'asset', scope_id: 'p1' });
+    expect(JSON.parse(String(capture.calls[1].init.body))).toEqual({ email: 'x@y.z', role: 'client', scope_type: 'project', scope_id: 'p2' });
     expect(capture.calls[0].url).toBe('/api/v1/identity/workspaces/w1/invitations');
     expect(capture.calls[0].init.method).toBe('POST');
   });

@@ -19,6 +19,7 @@ pub struct IdentityService {
     transactor: Arc<dyn Transactor>,
     hasher: Arc<dyn PasswordHasher>,
     tokens: Arc<dyn TokenGenerator>,
+    scope_directory: Arc<dyn ScopeDirectoryPort>,
 }
 
 impl IdentityService {
@@ -26,11 +27,13 @@ impl IdentityService {
         transactor: Arc<dyn Transactor>,
         hasher: Arc<dyn PasswordHasher>,
         tokens: Arc<dyn TokenGenerator>,
+        scope_directory: Arc<dyn ScopeDirectoryPort>,
     ) -> Self {
         IdentityService {
             transactor,
             hasher,
             tokens,
+            scope_directory,
         }
     }
 
@@ -64,21 +67,6 @@ impl IdentityService {
             .await?
             .ok_or_else(|| AppError::NotFound("user".into()))?;
         Ok(user.into())
-    }
-
-    /// The caller's roles in the workspace that cover the scope, or a 404
-    /// that hides the workspace from non-members.
-    async fn covering_roles(
-        tx: &mut dyn Transaction,
-        caller: UserId,
-        workspace: WorkspaceId,
-        scope: Scope,
-    ) -> Result<Vec<Role>, AppError> {
-        let roles = tx.roles_covering(workspace, caller, scope).await?;
-        if roles.is_empty() {
-            return Err(AppError::NotFound("workspace".into()));
-        }
-        Ok(roles)
     }
 }
 
@@ -116,6 +104,7 @@ impl IdentityUseCases for IdentityService {
             name: workspace_name,
             slug,
             created_by: user.id,
+            owner_role: request.starting_role,
             created_at,
         };
         tx.create_workspace(&workspace).await?;
@@ -123,7 +112,7 @@ impl IdentityUseCases for IdentityService {
             id: MembershipId(Uuid::new_v4()),
             workspace_id: workspace.id,
             user_id: user.id,
-            role: request.starting_role,
+            role: Role::WorkspaceAdmin,
             scope: Scope::workspace(),
             invited_by: None,
             created_at,
@@ -198,8 +187,26 @@ impl IdentityUseCases for IdentityService {
         check_scope(request.role, request.scope)?;
 
         let mut tx = self.transactor.begin().await?;
-        let roles =
-            IdentityService::covering_roles(&mut *tx, caller, workspace, request.scope).await?;
+        let member_roles = tx.roles_in(workspace, caller).await?;
+        if member_roles.is_empty() {
+            return Err(AppError::NotFound("workspace".into()));
+        }
+        let roles = tx.roles_covering(workspace, caller, request.scope).await?;
+        if roles.is_empty() {
+            return Err(AppError::Forbidden);
+        }
+        if !self
+            .scope_directory
+            .scope_exists(workspace, request.scope)
+            .await?
+        {
+            let kind = match request.scope.scope_type {
+                propty_core::ScopeType::Project => "project",
+                propty_core::ScopeType::Asset => "asset",
+                propty_core::ScopeType::Workspace => "workspace",
+            };
+            return Err(AppError::NotFound(kind.into()));
+        }
         let mut verdict = Err(InviteRefusal::Forbidden);
         let mut allowed = None;
         for role in roles {
@@ -274,10 +281,23 @@ impl IdentityUseCases for IdentityService {
         if roles.is_empty() {
             return Err(AppError::NotFound("workspace".into()));
         }
-        if roles.iter().all(|role| !may_invite(*role)) {
-            return Err(AppError::Forbidden);
+        let mut pending = tx.pending_invitations(workspace).await?;
+        if !roles.contains(&Role::WorkspaceAdmin) {
+            let memberships: Vec<_> = tx
+                .memberships_with_workspaces(caller)
+                .await?
+                .into_iter()
+                .filter(|view| view.workspace.id == workspace)
+                .collect();
+            if memberships.is_empty() || memberships.iter().all(|view| !may_invite(view.role)) {
+                return Err(AppError::Forbidden);
+            }
+            pending.retain(|invitation| {
+                memberships
+                    .iter()
+                    .any(|view| view.scope == invitation.scope)
+            });
         }
-        let pending = tx.pending_invitations(workspace).await?;
         tx.commit().await?;
         Ok(pending)
     }
@@ -427,12 +447,26 @@ mod tests {
         }
     }
 
+    struct AllScopes;
+
+    #[async_trait]
+    impl ScopeDirectoryPort for AllScopes {
+        async fn scope_exists(
+            &self,
+            _workspace: WorkspaceId,
+            _scope: Scope,
+        ) -> Result<bool, AppError> {
+            Ok(true)
+        }
+    }
+
     fn service() -> (IdentityService, InMemory) {
         let store = InMemory::default();
         let service = IdentityService::new(
             Arc::new(store.clone()),
             Arc::new(PlainHasher),
             Arc::new(CountingTokens::default()),
+            Arc::new(AllScopes),
         );
         (service, store)
     }
@@ -454,8 +488,12 @@ mod tests {
             .expect("the developer registers")
     }
 
-    fn property() -> Scope {
-        Scope::property(ScopeId(Uuid::new_v4()))
+    fn asset_scope() -> Scope {
+        Scope::asset(ScopeId(Uuid::new_v4()))
+    }
+
+    fn project_scope() -> Scope {
+        Scope::project(ScopeId(Uuid::new_v4()))
     }
 
     fn add_membership(
@@ -496,8 +534,9 @@ mod tests {
         assert_eq!(signed.user.email, "ada@example.com");
         assert_eq!(signed.user.full_name, "Acme");
         assert_eq!(signed.memberships.len(), 1);
-        assert_eq!(signed.memberships[0].role, Role::Client);
+        assert_eq!(signed.memberships[0].role, Role::WorkspaceAdmin);
         assert_eq!(signed.memberships[0].scope, Scope::workspace());
+        assert_eq!(signed.memberships[0].workspace.owner_role, Role::Client);
         assert_eq!(signed.memberships[0].workspace.name, "Acme Homes");
         assert!(
             signed.memberships[0]
@@ -545,7 +584,7 @@ mod tests {
             (409, "conflict", "email already in use".into())
         );
 
-        for role in [Role::Tenant, Role::PropertyManager] {
+        for role in [Role::Tenant, Role::PropertyManager, Role::WorkspaceAdmin] {
             let error = service
                 .register(register_request("new@example.com", "New", role))
                 .await
@@ -646,13 +685,13 @@ mod tests {
         let (service, store) = service();
         let signed = developer(&service).await;
         let workspace = signed.memberships[0].workspace.id;
-        let property = property();
+        let asset = asset_scope();
         add_membership(
             &store,
             workspace,
             signed.user.id,
             Role::PropertyManager,
-            property,
+            asset,
         );
 
         let context = service
@@ -666,31 +705,40 @@ mod tests {
             .iter()
             .find(|m| m.role == Role::PropertyManager)
             .expect("the property membership");
-        assert_eq!(manager.scope, property);
+        assert_eq!(manager.scope, asset);
     }
 
     #[tokio::test]
     async fn invitations_follow_the_matrix() {
         let (service, store) = service();
-        let signed = developer(&service).await;
-        let workspace = signed.memberships[0].workspace.id;
-        let property = property();
+        let owner = developer(&service).await;
+        let workspace = owner.memberships[0].workspace.id;
+        let project = project_scope();
+        let other_project = project_scope();
+        let asset = asset_scope();
 
-        let mut members = Vec::new();
-        for role in Role::ALL {
+        let mut users = Vec::new();
+        for (email, role, scope) in [
+            ("project-dev@example.com", Role::Developer, project),
+            ("project-client@example.com", Role::Client, project),
+            ("asset-client@example.com", Role::Client, asset),
+            ("manager@example.com", Role::PropertyManager, asset),
+            ("tenant@example.com", Role::Tenant, asset),
+        ] {
             let user = service
-                .register(register_request(
-                    &format!("{}@example.com", role.as_str()),
-                    "Member",
-                    Role::Developer,
-                ))
+                .register(register_request(email, "Member", Role::Developer))
                 .await
                 .expect("register")
                 .user
                 .id;
-            add_membership(&store, workspace, user, role, Scope::workspace());
-            members.push((role, user));
+            add_membership(&store, workspace, user, role, scope);
+            users.push((role, user));
         }
+        let project_dev = users[0].1;
+        let project_client = users[1].1;
+        let asset_client = users[2].1;
+        let manager = users[3].1;
+        let tenant = users[4].1;
         let outsider = service
             .register(register_request(
                 "outsider@example.com",
@@ -709,57 +757,93 @@ mod tests {
         };
         let cases: Vec<(UserId, &str, Invite, &str)> = vec![
             (
-                members[0].1,
-                "developer invites a client at the workspace",
-                invite("a", Role::Client, Scope::workspace()),
+                owner.user.id,
+                "owner invites a client at the project",
+                invite("a", Role::Client, project),
                 "ok",
             ),
             (
-                members[1].1,
-                "client invites a developer at the workspace",
-                invite("b", Role::Developer, Scope::workspace()),
+                owner.user.id,
+                "owner invites a client at the asset",
+                invite("b", Role::Client, asset),
                 "ok",
             ),
             (
-                members[1].1,
-                "client invites a manager at a property",
-                invite("c", Role::PropertyManager, property),
+                owner.user.id,
+                "owner invites a manager at the asset",
+                invite("c", Role::PropertyManager, asset),
                 "ok",
             ),
             (
-                members[1].1,
-                "client invites a tenant at the workspace",
-                invite("d", Role::Tenant, Scope::workspace()),
+                owner.user.id,
+                "owner invites a tenant at the asset",
+                invite("d", Role::Tenant, asset),
+                "ok",
+            ),
+            (
+                owner.user.id,
+                "owner invites a client at the workspace",
+                invite("e", Role::Client, Scope::workspace()),
                 "bad_request",
             ),
             (
-                members[1].1,
-                "client invites a tenant at a property",
-                invite("e", Role::Tenant, property),
-                "ok",
-            ),
-            (
-                members[0].1,
-                "developer invites a tenant at a property",
-                invite("f", Role::Tenant, property),
+                owner.user.id,
+                "owner invites another owner",
+                invite("f", Role::WorkspaceAdmin, Scope::workspace()),
                 "forbidden",
             ),
             (
-                members[2].1,
-                "manager invites a tenant at a property",
-                invite("g", Role::Tenant, property),
+                project_dev,
+                "project developer invites a client on that project",
+                invite("g", Role::Client, project),
                 "ok",
             ),
             (
-                members[3].1,
+                project_dev,
+                "project developer invites on another project",
+                invite("h", Role::Client, other_project),
+                "forbidden",
+            ),
+            (
+                project_client,
+                "project client invites a developer on that project",
+                invite("i", Role::Developer, project),
+                "ok",
+            ),
+            (
+                project_client,
+                "project client invites a manager on an asset",
+                invite("j", Role::PropertyManager, asset),
+                "forbidden",
+            ),
+            (
+                asset_client,
+                "asset client invites a manager on that asset",
+                invite("k", Role::PropertyManager, asset),
+                "ok",
+            ),
+            (
+                asset_client,
+                "asset client invites a tenant on that asset",
+                invite("l", Role::Tenant, asset),
+                "ok",
+            ),
+            (
+                manager,
+                "manager invites a tenant on that asset",
+                invite("m", Role::Tenant, asset),
+                "ok",
+            ),
+            (
+                tenant,
                 "tenant invites anyone",
-                invite("h", Role::Client, Scope::workspace()),
+                invite("n", Role::Client, asset),
                 "forbidden",
             ),
             (
                 outsider,
                 "a non-member",
-                invite("i", Role::Client, Scope::workspace()),
+                invite("o", Role::Client, project),
                 "not_found",
             ),
         ];
@@ -778,13 +862,70 @@ mod tests {
         }
 
         let stored = store.snapshot().invitations;
-        let at_property = stored
+        let at_asset = stored
             .iter()
             .find(|i| i.email == "c@example.com")
             .expect("stored");
-        assert_eq!(at_property.scope, property, "the scope is kept");
-        assert_eq!(at_property.invited_by, members[1].1);
+        assert_eq!(at_asset.scope, asset, "the scope is kept");
+        assert_eq!(at_asset.invited_by, owner.user.id);
         assert!(stored.iter().all(|i| i.status == InvitationStatus::Pending));
+    }
+
+    struct RejectingScopes;
+
+    #[async_trait]
+    impl ScopeDirectoryPort for RejectingScopes {
+        async fn scope_exists(
+            &self,
+            _workspace: WorkspaceId,
+            _scope: Scope,
+        ) -> Result<bool, AppError> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invitation_to_a_missing_resource_is_not_found() {
+        let store = InMemory::default();
+        let service = IdentityService::new(
+            Arc::new(store.clone()),
+            Arc::new(PlainHasher),
+            Arc::new(CountingTokens::default()),
+            Arc::new(RejectingScopes),
+        );
+        let owner = developer(&service).await;
+        let workspace = owner.memberships[0].workspace.id;
+        let error = service
+            .create_invitation(
+                owner.user.id,
+                workspace,
+                Invite {
+                    email: "new@example.com".into(),
+                    role: Role::Client,
+                    scope: project_scope(),
+                },
+            )
+            .await
+            .err()
+            .expect("a missing project");
+        assert_eq!(
+            error.parts(),
+            (404, "not_found", "project not found".into())
+        );
+        let error = service
+            .create_invitation(
+                owner.user.id,
+                workspace,
+                Invite {
+                    email: "new@example.com".into(),
+                    role: Role::Tenant,
+                    scope: asset_scope(),
+                },
+            )
+            .await
+            .err()
+            .expect("a missing asset");
+        assert_eq!(error.parts(), (404, "not_found", "asset not found".into()));
     }
 
     #[tokio::test]
@@ -802,12 +943,13 @@ mod tests {
             .expect("register")
             .user
             .id;
-        add_membership(&store, workspace, other, Role::Client, Scope::workspace());
+        let project = project_scope();
+        add_membership(&store, workspace, other, Role::Client, project);
 
         let request = |email: &str| Invite {
             email: email.into(),
             role: Role::Client,
-            scope: Scope::workspace(),
+            scope: project,
         };
         let error = service
             .create_invitation(signed.user.id, workspace, request("other@example.com"))
@@ -866,14 +1008,15 @@ mod tests {
             .expect("register")
             .user
             .id;
+        let project = project_scope();
         for user in [client, another] {
-            add_membership(&store, workspace, user, Role::Client, Scope::workspace());
+            add_membership(&store, workspace, user, Role::Client, project);
         }
 
         let invite = |email: &str| Invite {
             email: email.into(),
             role: Role::Developer,
-            scope: Scope::workspace(),
+            scope: project,
         };
         let by_client = service
             .create_invitation(client, workspace, invite("x@example.com"))
@@ -940,6 +1083,7 @@ mod tests {
         let (service, store) = service();
         let signed = developer(&service).await;
         let workspace = signed.memberships[0].workspace.id;
+        let project = project_scope();
         let created = service
             .create_invitation(
                 signed.user.id,
@@ -947,7 +1091,7 @@ mod tests {
                 Invite {
                     email: "new@example.com".into(),
                     role: Role::Client,
-                    scope: Scope::workspace(),
+                    scope: project,
                 },
             )
             .await
@@ -982,6 +1126,7 @@ mod tests {
         assert_eq!(accepted.user.full_name, "New Person");
         assert_eq!(accepted.memberships.len(), 1);
         assert_eq!(accepted.memberships[0].role, Role::Client);
+        assert_eq!(accepted.memberships[0].scope, project);
         assert_eq!(accepted.memberships[0].workspace.id, workspace);
         assert!(
             service
@@ -1003,6 +1148,7 @@ mod tests {
         let (service, store) = service();
         let signed = developer(&service).await;
         let workspace = signed.memberships[0].workspace.id;
+        let project = project_scope();
         let existing = service
             .register(register_request(
                 "existing@example.com",
@@ -1030,7 +1176,7 @@ mod tests {
                 Invite {
                     email: "existing@example.com".into(),
                     role: Role::Client,
-                    scope: Scope::workspace(),
+                    scope: project,
                 },
             )
             .await
@@ -1085,6 +1231,7 @@ mod tests {
         let (service, store) = service();
         let signed = developer(&service).await;
         let workspace = signed.memberships[0].workspace.id;
+        let project = project_scope();
         let invite = |email: &'static str| {
             let service = &service;
             async move {
@@ -1095,7 +1242,7 @@ mod tests {
                         Invite {
                             email: email.into(),
                             role: Role::Client,
-                            scope: Scope::workspace(),
+                            scope: project,
                         },
                     )
                     .await
@@ -1150,6 +1297,7 @@ mod tests {
         let (service, store) = service();
         let signed = developer(&service).await;
         let workspace = signed.memberships[0].workspace.id;
+        let project = project_scope();
         let existing = service
             .register(register_request(
                 "existing@example.com",
@@ -1160,13 +1308,7 @@ mod tests {
             .expect("register")
             .user
             .id;
-        add_membership(
-            &store,
-            workspace,
-            existing,
-            Role::Developer,
-            Scope::workspace(),
-        );
+        add_membership(&store, workspace, existing, Role::Developer, project);
         let created = service
             .create_invitation(
                 signed.user.id,
@@ -1174,19 +1316,13 @@ mod tests {
                 Invite {
                     email: "existing@example.com".into(),
                     role: Role::Client,
-                    scope: Scope::workspace(),
+                    scope: project,
                 },
             )
             .await
             .expect("invite");
         // The role is granted by another path after the invite went out.
-        add_membership(
-            &store,
-            workspace,
-            existing,
-            Role::Client,
-            Scope::workspace(),
-        );
+        add_membership(&store, workspace, existing, Role::Client, project);
         let request = Accept {
             token: created.token,
             password: None,
@@ -1205,6 +1341,8 @@ mod tests {
         let (service, store) = service();
         let signed = developer(&service).await;
         let workspace = signed.memberships[0].workspace.id;
+        let project = project_scope();
+        let asset = asset_scope();
         service
             .create_invitation(
                 signed.user.id,
@@ -1212,11 +1350,23 @@ mod tests {
                 Invite {
                     email: "new@example.com".into(),
                     role: Role::Client,
-                    scope: Scope::workspace(),
+                    scope: project,
                 },
             )
             .await
-            .expect("invite");
+            .expect("project invite");
+        service
+            .create_invitation(
+                signed.user.id,
+                workspace,
+                Invite {
+                    email: "new-tenant@example.com".into(),
+                    role: Role::Tenant,
+                    scope: asset,
+                },
+            )
+            .await
+            .expect("asset invite");
 
         let tenant = service
             .register(register_request(
@@ -1228,7 +1378,7 @@ mod tests {
             .expect("register")
             .user
             .id;
-        add_membership(&store, workspace, tenant, Role::Tenant, Scope::workspace());
+        add_membership(&store, workspace, tenant, Role::Tenant, asset);
         let outsider = service
             .register(register_request(
                 "outsider@example.com",
@@ -1243,13 +1393,22 @@ mod tests {
         let listed = service
             .list_invitations(signed.user.id, workspace)
             .await
-            .expect("the developer lists");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].email, "new@example.com");
+            .expect("the owner lists");
+        assert_eq!(listed.len(), 2, "the owner sees both scopes");
 
-        for (email, role) in [
-            ("client@example.com", Role::Client),
-            ("manager@example.com", Role::PropertyManager),
+        for (email, role, scope, want) in [
+            (
+                "client@example.com",
+                Role::Client,
+                project,
+                "new@example.com",
+            ),
+            (
+                "manager@example.com",
+                Role::PropertyManager,
+                asset,
+                "new-tenant@example.com",
+            ),
         ] {
             let member = service
                 .register(register_request(email, "Member", Role::Developer))
@@ -1257,12 +1416,13 @@ mod tests {
                 .expect("register")
                 .user
                 .id;
-            add_membership(&store, workspace, member, role, Scope::workspace());
+            add_membership(&store, workspace, member, role, scope);
             let listed = service
                 .list_invitations(member, workspace)
                 .await
                 .unwrap_or_else(|error| panic!("a {role:?} may invite, so lists: {error:?}"));
-            assert_eq!(listed.len(), 1, "a {role:?} sees the pending invitation");
+            assert_eq!(listed.len(), 1, "a {role:?} sees only its scope");
+            assert_eq!(listed[0].email, want);
         }
 
         let error = service

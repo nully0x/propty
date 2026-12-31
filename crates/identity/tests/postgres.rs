@@ -36,6 +36,7 @@ fn workspace(created_by: UserId, name: &str) -> Workspace {
         name: name.into(),
         slug: format!("{}-{}", name, Uuid::new_v4().simple()),
         created_by,
+        owner_role: Role::Developer,
         created_at: Utc::now(),
     }
 }
@@ -95,7 +96,7 @@ async fn owner_with_workspace(postgres: &Postgres) -> (User, Workspace) {
     tx.add_membership(&membership(
         workspace.id,
         owner.id,
-        Role::Developer,
+        Role::WorkspaceAdmin,
         Scope::workspace(),
     ))
     .await
@@ -163,41 +164,35 @@ async fn memberships_are_unique_per_role_and_scope_including_a_null_scope(pool: 
     let (owner, workspace) = owner_with_workspace(&postgres).await;
 
     let mut tx = postgres.begin().await.expect("begin");
-    let member = user("member@example.com");
-    tx.create_user(&member).await.expect("create the member");
-    tx.add_membership(&membership(
-        workspace.id,
-        member.id,
-        Role::Client,
-        Scope::workspace(),
-    ))
-    .await
-    .expect("the first membership");
-    tx.commit().await.expect("commit");
-
-    let mut tx = postgres.begin().await.expect("begin");
     let error = tx
         .add_membership(&membership(
             workspace.id,
-            member.id,
-            Role::Client,
+            owner.id,
+            Role::WorkspaceAdmin,
             Scope::workspace(),
         ))
         .await
         .expect_err("a null scope still counts in the unique key");
     assert_eq!(error.parts(), conflict(), "{error}");
+    drop(tx);
 
-    let property = Scope::property(ScopeId(Uuid::new_v4()));
     let mut tx = postgres.begin().await.expect("begin");
+    let member = user("member@example.com");
+    tx.create_user(&member).await.expect("create the member");
+    let project = Scope::project(ScopeId(Uuid::new_v4()));
+    let asset = Scope::asset(ScopeId(Uuid::new_v4()));
+    tx.add_membership(&membership(workspace.id, member.id, Role::Client, project))
+        .await
+        .expect("the first membership");
     tx.add_membership(&membership(
         workspace.id,
         member.id,
         Role::PropertyManager,
-        property,
+        asset,
     ))
     .await
     .expect("another role");
-    tx.add_membership(&membership(workspace.id, member.id, Role::Client, property))
+    tx.add_membership(&membership(workspace.id, member.id, Role::Client, asset))
         .await
         .expect("the same role at another scope");
     tx.commit().await.expect("commit");
@@ -215,35 +210,29 @@ async fn memberships_are_unique_per_role_and_scope_including_a_null_scope(pool: 
         .expect("views");
     assert_eq!(views.len(), 3);
     assert!(views.iter().all(|view| view.workspace.id == workspace.id));
+    assert!(
+        views
+            .iter()
+            .all(|view| view.workspace.owner_role == Role::Developer)
+    );
     tx.commit().await.expect("commit");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn roles_cover_the_target_scope(pool: PgPool) {
     let postgres = Postgres::new(pool);
-    let (_, workspace) = owner_with_workspace(&postgres).await;
-    let property = Scope::property(ScopeId(Uuid::new_v4()));
-    let other_property = Scope::property(ScopeId(Uuid::new_v4()));
+    let (wide, workspace) = owner_with_workspace(&postgres).await;
+    let asset = Scope::asset(ScopeId(Uuid::new_v4()));
+    let other_asset = Scope::asset(ScopeId(Uuid::new_v4()));
 
     let mut tx = postgres.begin().await.expect("begin");
-    let wide = user("wide@example.com");
     let narrow = user("narrow@example.com");
-    for user in [&wide, &narrow] {
-        tx.create_user(user).await.expect("create");
-    }
-    tx.add_membership(&membership(
-        workspace.id,
-        wide.id,
-        Role::Client,
-        Scope::workspace(),
-    ))
-    .await
-    .expect("add");
+    tx.create_user(&narrow).await.expect("create");
     tx.add_membership(&membership(
         workspace.id,
         narrow.id,
         Role::PropertyManager,
-        property,
+        asset,
     ))
     .await
     .expect("add");
@@ -261,25 +250,17 @@ async fn roles_cover_the_target_scope(pool: PgPool) {
     );
 
     let roles = tx
-        .roles_covering(workspace.id, wide.id, property)
+        .roles_covering(workspace.id, wide.id, asset)
         .await
         .expect("covering");
-    assert_eq!(
-        roles,
-        vec![Role::Client],
-        "a workspace membership covers a property"
-    );
+    assert_eq!(roles, vec![Role::WorkspaceAdmin]);
     let roles = tx
-        .roles_covering(workspace.id, narrow.id, property)
+        .roles_covering(workspace.id, narrow.id, asset)
         .await
         .expect("covering");
-    assert_eq!(
-        roles,
-        vec![Role::PropertyManager],
-        "a property membership covers its own property"
-    );
+    assert_eq!(roles, vec![Role::PropertyManager]);
     assert!(
-        tx.roles_covering(workspace.id, narrow.id, other_property)
+        tx.roles_covering(workspace.id, narrow.id, other_asset)
             .await
             .expect("covering")
             .is_empty()
@@ -292,12 +273,17 @@ async fn roles_cover_the_target_scope(pool: PgPool) {
     );
 
     assert!(
-        tx.has_membership(workspace.id, wide.id, Role::Client, Scope::workspace())
-            .await
-            .expect("has")
+        tx.has_membership(
+            workspace.id,
+            wide.id,
+            Role::WorkspaceAdmin,
+            Scope::workspace()
+        )
+        .await
+        .expect("has")
     );
     assert!(
-        !tx.has_membership(workspace.id, wide.id, Role::Tenant, Scope::workspace())
+        !tx.has_membership(workspace.id, wide.id, Role::Tenant, asset)
             .await
             .expect("has")
     );
@@ -308,12 +294,13 @@ async fn roles_cover_the_target_scope(pool: PgPool) {
 async fn invitations_allow_one_pending_per_target_and_flip_once(pool: PgPool) {
     let postgres = Postgres::new(pool);
     let (owner, workspace) = owner_with_workspace(&postgres).await;
+    let project = Scope::project(ScopeId(Uuid::new_v4()));
     let make = || {
         invitation(
             workspace.id,
             "new@example.com",
             Role::Client,
-            Scope::workspace(),
+            project,
             owner.id,
         )
     };
@@ -339,7 +326,7 @@ async fn invitations_allow_one_pending_per_target_and_flip_once(pool: PgPool) {
         .expect("found");
     assert_eq!(
         (found.id, found.role, found.scope),
-        (first.id, Role::Client, Scope::workspace())
+        (first.id, Role::Client, project)
     );
     assert_eq!(
         tx.find_invitation(first.id)
@@ -349,14 +336,9 @@ async fn invitations_allow_one_pending_per_target_and_flip_once(pool: PgPool) {
         Some(first.id)
     );
     assert!(
-        tx.has_pending(
-            workspace.id,
-            "new@example.com",
-            Role::Client,
-            Scope::workspace()
-        )
-        .await
-        .expect("pending")
+        tx.has_pending(workspace.id, "new@example.com", Role::Client, project)
+            .await
+            .expect("pending")
     );
     assert_eq!(
         tx.pending_invitations(workspace.id)
@@ -485,23 +467,32 @@ async fn the_schema_rejects_what_the_domain_rejects(pool: PgPool) {
     for (sql, label) in [
         (
             "insert into memberships (id, workspace_id, user_id, role, scope_type)
-             values ($1, $2, $3, 'owner', 'workspace')",
+             values (gen_random_uuid(), $1, $2, 'owner', 'workspace')",
             "an unknown role",
         ),
         (
             "insert into memberships (id, workspace_id, user_id, role, scope_type)
-             values ($1, $2, $3, 'client', 'building')",
+             values (gen_random_uuid(), $1, $2, 'client', 'building')",
             "an unknown scope type",
         ),
         (
             "insert into memberships (id, workspace_id, user_id, role, scope_type, scope_id)
-             values ($1, $2, $3, 'client', 'workspace', null),
-                    ($4, $2, $3, 'client', 'workspace', null)",
-            "two identical memberships with a null scope",
+             values (gen_random_uuid(), $1, $2, 'client', 'project', $3),
+                    (gen_random_uuid(), $1, $2, 'client', 'project', $3)",
+            "two identical memberships with the same scope",
+        ),
+        (
+            "insert into memberships (id, workspace_id, user_id, role, scope_type)
+             values (gen_random_uuid(), $1, $2, 'client', 'workspace')",
+            "an operational role at workspace scope",
+        ),
+        (
+            "insert into memberships (id, workspace_id, user_id, role, scope_type, scope_id)
+             values (gen_random_uuid(), $1, $2, 'workspace_admin', 'workspace', $3)",
+            "a workspace admin with a scope id",
         ),
     ] {
         let result = sqlx::query(sql)
-            .bind(Uuid::new_v4())
             .bind(workspace.id.0)
             .bind(owner.id.0)
             .bind(Uuid::new_v4())

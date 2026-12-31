@@ -1,5 +1,9 @@
 # Checkpoint 01: Identity
 
+> Superseded in part by [MVP: Scoped access](mvp-scoped-access.md): roles now
+> include `workspace_admin`, scopes are `workspace`, `project`, and `asset`,
+> and operational roles only receive project or asset memberships.
+
 Date: 2026-12-25.
 Branch: `feat/slice-01-identity`, from `main` at `2bf26f0`.
 Spec: the Slice 01 handoff (hexagonal architecture, invitation matrix,

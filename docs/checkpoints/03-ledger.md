@@ -1,5 +1,9 @@
 # Checkpoint 03: Two-way payment ledger
 
+> Access is superseded in part by [MVP: Scoped access](mvp-scoped-access.md):
+> ledger access is checked against the project scope rather than workspace
+> membership alone.
+
 Date: 2026-12-29.
 Branch: `feat/slice-03-ledger`, from `main` at `619fd7a` (PR #1 merged Slice 02).
 Spec: the Slice 03 handoff (immutable maker-checker ledger with proof

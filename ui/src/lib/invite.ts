@@ -1,5 +1,5 @@
-export type Role = 'developer' | 'client' | 'property_manager' | 'tenant';
-export type ScopeType = 'workspace' | 'property';
+export type Role = 'workspace_admin' | 'developer' | 'client' | 'property_manager' | 'tenant';
+export type ScopeType = 'workspace' | 'project' | 'asset';
 
 export interface InviteTarget {
   role: Role;
@@ -7,13 +7,19 @@ export interface InviteTarget {
 }
 
 const matrix: Partial<Record<Role, Partial<Record<Role, ScopeType[]>>>> = {
-  developer: { client: ['workspace'] },
-  client: {
-    developer: ['workspace'],
-    property_manager: ['workspace', 'property'],
-    tenant: ['property'],
+  workspace_admin: {
+    developer: ['project'],
+    client: ['project', 'asset'],
+    property_manager: ['asset'],
+    tenant: ['asset'],
   },
-  property_manager: { tenant: ['property'] },
+  developer: { client: ['project'] },
+  client: {
+    developer: ['project'],
+    property_manager: ['asset'],
+    tenant: ['asset'],
+  },
+  property_manager: { tenant: ['asset'] },
 };
 
 /** The scopes in which `caller` may invite `target`, or null when never. Mirrors the server matrix. */
@@ -29,6 +35,7 @@ export function inviteTargets(caller: Role): InviteTarget[] {
 }
 
 const labels: Record<Role, string> = {
+  workspace_admin: 'Workspace owner',
   developer: 'Developer',
   client: 'Client',
   property_manager: 'Property manager',
@@ -41,7 +48,8 @@ export function roleLabel(role: Role): string {
 
 const scopeLabels: Record<ScopeType, string> = {
   workspace: 'the whole workspace',
-  property: 'one property',
+  project: 'one project',
+  asset: 'one asset',
 };
 
 export function scopeLabel(scope: ScopeType): string {

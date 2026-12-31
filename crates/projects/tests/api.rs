@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use propty_core::{AppError, Role, UserId, WorkspaceId};
+use propty_core::{AppError, ProjectId, Role, UserId, WorkspaceId};
 use propty_projects::adapters::http::router;
 use propty_projects::domain::MAX_FILE_SIZE_BYTES;
 use propty_projects::in_memory::{InMemory, MemoryStorage};
-use propty_projects::ports::outbound::{SessionResolver, WorkspaceAccessPort};
+use propty_projects::ports::outbound::{
+    ProjectAccess, SessionResolver, WorkspaceAccess, WorkspaceAccessPort,
+};
 use propty_projects::{ProjectsService, ProjectsUseCases};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -23,19 +25,75 @@ const BASE: &str = "/api/v1/projects";
 type Roles = HashMap<(WorkspaceId, UserId), Vec<Role>>;
 type Sessions = HashMap<String, UserId>;
 
-#[derive(Clone, Default)]
-struct TestAccess(Arc<Mutex<Roles>>);
+#[derive(Clone)]
+struct TestAccess {
+    roles: Arc<Mutex<Roles>>,
+    store: InMemory,
+}
 
 #[async_trait::async_trait]
 impl WorkspaceAccessPort for TestAccess {
-    async fn roles_in(&self, workspace: WorkspaceId, user: UserId) -> Result<Vec<Role>, AppError> {
-        Ok(self
-            .0
+    async fn workspace_access(
+        &self,
+        workspace: WorkspaceId,
+        user: UserId,
+    ) -> Result<Option<WorkspaceAccess>, AppError> {
+        let roles = self
+            .roles
             .lock()
             .unwrap()
             .get(&(workspace, user))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if roles.is_empty() {
+            return Ok(None);
+        }
+        if roles.contains(&Role::WorkspaceAdmin) {
+            return Ok(Some(WorkspaceAccess::Admin));
+        }
+        let mut project_ids: Vec<ProjectId> = self
+            .store
+            .snapshot()
+            .projects
+            .iter()
+            .filter(|project| project.workspace_id == workspace)
+            .map(|project| project.id)
+            .collect();
+        project_ids.sort_by_key(|id| id.0);
+        Ok(Some(WorkspaceAccess::Scoped { roles, project_ids }))
+    }
+
+    async fn project_access(
+        &self,
+        workspace: WorkspaceId,
+        _project: ProjectId,
+        user: UserId,
+    ) -> Result<Option<ProjectAccess>, AppError> {
+        let roles = self
+            .roles
+            .lock()
+            .unwrap()
+            .get(&(workspace, user))
+            .cloned()
+            .unwrap_or_default();
+        if roles.is_empty() {
+            return Ok(None);
+        }
+        if roles.contains(&Role::WorkspaceAdmin) {
+            let owner_role = if roles.contains(&Role::Client) && !roles.contains(&Role::Developer) {
+                Role::Client
+            } else {
+                Role::Developer
+            };
+            return Ok(Some(ProjectAccess {
+                admin: true,
+                roles: vec![owner_role],
+            }));
+        }
+        Ok(Some(ProjectAccess {
+            admin: false,
+            roles,
+        }))
     }
 }
 
@@ -57,11 +115,15 @@ struct App {
 }
 
 fn app() -> App {
-    let access = TestAccess::default();
+    let store = InMemory::default();
+    let access = TestAccess {
+        roles: Arc::new(Mutex::new(HashMap::new())),
+        store: store.clone(),
+    };
     let sessions = TestSessions::default();
     let workspace = WorkspaceId(Uuid::new_v4());
     let service: Arc<dyn ProjectsUseCases> = Arc::new(ProjectsService::new(
-        Arc::new(InMemory::default()),
+        Arc::new(store),
         Arc::new(access.clone()),
         Arc::new(MemoryStorage::default()),
     ));
@@ -78,7 +140,7 @@ fn member(app: &App, role: Role) -> String {
     let user = UserId(Uuid::new_v4());
     let token = format!("token-{}", Uuid::new_v4());
     app.access
-        .0
+        .roles
         .lock()
         .unwrap()
         .entry((app.workspace, user))
@@ -88,6 +150,16 @@ fn member(app: &App, role: Role) -> String {
     token
 }
 
+fn grant(app: &App, token: &str, role: Role) {
+    let user = app.sessions.0.lock().unwrap()[token];
+    app.access
+        .roles
+        .lock()
+        .unwrap()
+        .entry((app.workspace, user))
+        .or_default()
+        .push(role);
+}
 /// A token for a user with a session and no membership at all.
 fn stranger(app: &App) -> String {
     let token = format!("token-{}", Uuid::new_v4());
@@ -275,7 +347,7 @@ fn assert_error(
 #[tokio::test]
 async fn every_route_rejects_a_missing_or_dead_session_before_anything_else() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let milestone = create_milestone(&app, &dev, &project, "Foundation").await;
@@ -371,7 +443,7 @@ async fn every_route_rejects_a_missing_or_dead_session_before_anything_else() {
 async fn the_role_table_holds_over_http() {
     let all = |verdict: StatusCode| [verdict; 13];
     let developer = [
-        StatusCode::CREATED,    // create
+        StatusCode::FORBIDDEN,  // create
         StatusCode::OK,         // list
         StatusCode::OK,         // get
         StatusCode::OK,         // patch
@@ -389,7 +461,7 @@ async fn the_role_table_holds_over_http() {
         StatusCode::FORBIDDEN, // create
         StatusCode::OK,        // list
         StatusCode::OK,        // get
-        StatusCode::FORBIDDEN, // patch
+        StatusCode::OK,        // patch
         StatusCode::FORBIDDEN, // create milestone
         StatusCode::OK,        // list milestones
         StatusCode::FORBIDDEN, // patch milestone
@@ -401,7 +473,24 @@ async fn the_role_table_holds_over_http() {
         StatusCode::FORBIDDEN, // delete
     ];
 
-    let cases: [(Role, Option<&str>, [StatusCode; 13]); 5] = [
+    let owner = [
+        StatusCode::CREATED,    // create
+        StatusCode::OK,         // list
+        StatusCode::OK,         // get
+        StatusCode::OK,         // patch
+        StatusCode::CREATED,    // create milestone
+        StatusCode::OK,         // list milestones
+        StatusCode::OK,         // patch milestone
+        StatusCode::CREATED,    // create update
+        StatusCode::OK,         // list updates
+        StatusCode::CREATED,    // attach media
+        StatusCode::OK,         // download
+        StatusCode::OK,         // reorder
+        StatusCode::NO_CONTENT, // delete
+    ];
+
+    let cases: [(Role, Option<&str>, [StatusCode; 13]); 6] = [
+        (Role::WorkspaceAdmin, None, owner),
         (Role::Developer, None, developer),
         (Role::Client, None, client),
         (Role::PropertyManager, None, all(StatusCode::FORBIDDEN)),
@@ -415,7 +504,7 @@ async fn the_role_table_holds_over_http() {
 
     for (role, label, expected) in cases {
         let app = app();
-        let dev = member(&app, Role::Developer);
+        let dev = member(&app, Role::WorkspaceAdmin);
         let project = create_project(&app, &dev).await;
         let project = project["id"].as_str().expect("id").to_owned();
         let milestone = create_milestone(&app, &dev, &project, "Foundation").await;
@@ -597,7 +686,7 @@ async fn the_role_table_holds_over_http() {
 #[tokio::test]
 async fn the_developer_workflow_and_the_client_view() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
 
     let (status, _, created) = send(
         &app,
@@ -808,6 +897,7 @@ async fn the_developer_workflow_and_the_client_view() {
     assert!(headers.get(header::CONTENT_SECURITY_POLICY).is_some());
 
     let client = member(&app, Role::Client);
+    grant(&app, &client, Role::WorkspaceAdmin);
     let (status, _, listed) = send(
         &app,
         "GET",
@@ -839,13 +929,87 @@ async fn the_developer_workflow_and_the_client_view() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "the client sees the photo");
+    let (status, _, created) = send(
+        &app,
+        "POST",
+        &format!("/workspaces/{}", app.workspace.0),
+        Some(project_body()),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a client creates a project: {created}"
+    );
+    let client_project = created["id"].as_str().expect("id").to_owned();
+    let (status, _, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({
+            "name": "Client Renamed",
+            "planned_budget": "1300000.00",
+            "start_date": "2026-02-01",
+            "target_completion_date": "2027-01-31",
+        })),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a client edits the project: {updated}"
+    );
+    assert_eq!(updated["name"], "Client Renamed");
+    assert_eq!(updated["planned_budget"], "1300000.00");
+    assert_eq!(updated["start_date"], "2026-02-01");
+    assert_eq!(updated["target_completion_date"], "2027-01-31");
+    let (status, _, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({ "status": "completed" })),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a client completes the project: {updated}"
+    );
+    assert_eq!(updated["status"], "completed");
+    let (status, _, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({ "status": "archived" })),
+        Some(&client),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a client archives the project: {updated}"
+    );
+    assert_eq!(updated["status"], "archived");
+    let (status, _, response) = send(
+        &app,
+        "PATCH",
+        &format!("/{client_project}"),
+        Some(json!({ "name": "" })),
+        Some(&client),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "name must be 1 to 120 characters",
+        "a client's project edit is validated after authorization",
+    );
     for (method, path, body) in [
-        (
-            "POST",
-            format!("/workspaces/{}", app.workspace.0),
-            Some(project_body()),
-        ),
-        ("PATCH", format!("/{project}"), Some(json!({ "name": "x" }))),
         (
             "POST",
             format!("/{project}/milestones"),
@@ -861,7 +1025,6 @@ async fn the_developer_workflow_and_the_client_view() {
             format!("/{project}/updates"),
             Some(json!({ "title": "x", "body": "y" })),
         ),
-        ("PATCH", format!("/{project}"), Some(json!({ "name": "" }))),
     ] {
         let (status, _, response) = send(&app, method, &path, body, Some(&client)).await;
         assert_error(
@@ -895,7 +1058,7 @@ async fn the_developer_workflow_and_the_client_view() {
 #[tokio::test]
 async fn a_locked_project_answers_conflict_over_http() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let milestone = create_milestone(&app, &dev, &project, "Foundation").await;
@@ -1013,7 +1176,7 @@ async fn a_locked_project_answers_conflict_over_http() {
 #[tokio::test]
 async fn nullable_fields_clear_with_null_and_absent_fields_stay() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let milestone = create_milestone(&app, &dev, &project, "Foundation").await;
@@ -1073,7 +1236,7 @@ async fn nullable_fields_clear_with_null_and_absent_fields_stay() {
 #[tokio::test]
 async fn the_feed_pages_with_a_cursor_and_filters_by_milestone() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let foundation = create_milestone(&app, &dev, &project, "Foundation").await;
@@ -1153,7 +1316,7 @@ async fn the_feed_pages_with_a_cursor_and_filters_by_milestone() {
 #[tokio::test]
 async fn invalid_input_answers_in_the_error_contract() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let workspace = app.workspace.0.to_string();
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
@@ -1214,6 +1377,18 @@ async fn invalid_input_answers_in_the_error_contract() {
             format!("/{project}"),
             json!({ "currency": "US" }),
             "currency must be three uppercase ISO 4217 letters",
+        ),
+        (
+            "POST",
+            format!("/workspaces/{workspace}"),
+            json!({ "name": "x", "planned_budget": "1", "currency": "ABC", "start_date": "2026-01-15", "target_completion_date": "2026-12-15" }),
+            "currency must be one of NGN, USD, GBP, EUR, GHS, KES, ZAR",
+        ),
+        (
+            "PATCH",
+            format!("/{project}"),
+            json!({ "currency": "ABC" }),
+            "currency must be one of NGN, USD, GBP, EUR, GHS, KES, ZAR",
         ),
         (
             "POST",
@@ -1403,7 +1578,7 @@ async fn invalid_input_answers_in_the_error_contract() {
 #[tokio::test]
 async fn uploads_are_checked_at_the_boundary() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let update = create_update(&app, &dev, &project, None).await;
@@ -1535,7 +1710,7 @@ async fn uploads_are_checked_at_the_boundary() {
 #[tokio::test]
 async fn a_pdf_downloads_as_an_attachment_with_an_ascii_name() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let update = create_update(&app, &dev, &project, None).await;
@@ -1599,7 +1774,7 @@ async fn a_pdf_downloads_as_an_attachment_with_an_ascii_name() {
 #[tokio::test]
 async fn a_workspace_scoped_route_and_an_id_route_do_not_shadow_each_other() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let (status, _, response) = send(
         &app,
         "GET",
@@ -1647,7 +1822,7 @@ async fn feed_size(app: &App, token: &str, project: &str) -> usize {
 #[tokio::test]
 async fn an_update_is_created_with_its_files_in_one_request() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let path = format!("/{project}/updates");
@@ -1851,7 +2026,7 @@ async fn an_update_is_created_with_its_files_in_one_request() {
 #[tokio::test]
 async fn milestones_are_reordered_as_one_list() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
     let mut ids = Vec::new();
@@ -1971,7 +2146,7 @@ async fn milestones_are_reordered_as_one_list() {
 #[tokio::test]
 async fn an_attachment_is_deleted_by_its_developer_and_gone_for_everyone() {
     let app = app();
-    let dev = member(&app, Role::Developer);
+    let dev = member(&app, Role::WorkspaceAdmin);
     let client = member(&app, Role::Client);
     let project = create_project(&app, &dev).await;
     let project = project["id"].as_str().expect("id").to_owned();
@@ -2070,5 +2245,53 @@ async fn an_attachment_is_deleted_by_its_developer_and_gone_for_everyone() {
         "not_found",
         "route not found",
         "a word where an id goes",
+    );
+}
+
+#[tokio::test]
+async fn a_project_currency_is_supported_and_immutable_after_creation() {
+    let app = app();
+    let dev = member(&app, Role::WorkspaceAdmin);
+    let mut body = project_body();
+    body["currency"] = json!("USD");
+    let (status, _, created) = send(
+        &app,
+        "POST",
+        &format!("/workspaces/{}", app.workspace.0),
+        Some(body),
+        Some(&dev),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["currency"], "USD");
+    let project = created["id"].as_str().expect("id").to_owned();
+
+    let (status, _, updated) = send(
+        &app,
+        "PATCH",
+        &format!("/{project}"),
+        Some(json!({ "currency": "USD", "name": "Renamed" })),
+        Some(&dev),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["currency"], "USD");
+    assert_eq!(updated["name"], "Renamed");
+
+    let (status, _, response) = send(
+        &app,
+        "PATCH",
+        &format!("/{project}"),
+        Some(json!({ "currency": "NGN" })),
+        Some(&dev),
+    )
+    .await;
+    assert_error(
+        status,
+        &response,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "currency cannot be changed after the project is created",
+        "currency is immutable",
     );
 }

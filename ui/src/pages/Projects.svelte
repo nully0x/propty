@@ -2,9 +2,10 @@
   import { onMount } from 'svelte';
   import { api, type Project } from '../lib/api';
   import { failure } from '../lib/api';
-  import { formatDate, formatMoney, projectStatusLabel } from '../lib/projects';
+  import { currencyLabel, formatDate, formatMoney, projectStatusLabel, supportedCurrencies } from '../lib/projects';
   import { navigate } from '../lib/router';
-  import { roleIn, workspaceName } from '../lib/session.svelte';
+  import { canCreateProjects, canReadProjects } from '../lib/permissions';
+  import { session, workspaceName } from '../lib/session.svelte';
   import Button from '../lib/ui/Button.svelte';
   import Field from '../lib/ui/Field.svelte';
   import Notice from '../lib/ui/Notice.svelte';
@@ -25,7 +26,8 @@
   let startDate = $state(today());
   let targetDate = $state('');
 
-  const canWrite = $derived(roleIn(workspaceId) === 'developer');
+  const canCreate = $derived(canCreateProjects(session.memberships, workspaceId));
+  const canRead = $derived(canReadProjects(session.memberships, workspaceId));
   const title = $derived(workspaceName(workspaceId) ?? 'Projects');
 
   onMount(load);
@@ -75,7 +77,7 @@
 
 <Notice message={error} />
 
-{#if canWrite}
+{#if canCreate}
   <div class="row">
     <Button variant="primary" onclick={() => (showForm = !showForm)}>
       {showForm ? 'Hide the form' : 'New project'}
@@ -83,7 +85,7 @@
   </div>
 {/if}
 
-{#if showForm && canWrite}
+{#if showForm && canCreate}
   <section class="card">
     <h2>New project</h2>
     <form onsubmit={create}>
@@ -110,7 +112,11 @@
         </Field>
         <Field label="Currency">
           {#snippet children(id)}
-            <input {id} bind:value={currency} maxlength="3" required />
+            <select {id} bind:value={currency} required>
+            {#each supportedCurrencies as option (option)}
+              <option value={option}>{currencyLabel(option)}</option>
+            {/each}
+          </select>
           {/snippet}
         </Field>
       </div>
@@ -137,10 +143,12 @@
   <section class="card">
     <div class="empty">
       <strong>No projects yet.</strong>
-      {#if canWrite}
+      {#if canCreate}
         <span>Select New project to plan the first one.</span>
+      {:else if canRead}
+        <span>No projects are shared with you in this workspace yet.</span>
       {:else}
-        <span>A developer in this workspace plans the projects. You see them here once they exist.</span>
+        <span>You do not have access to build-mode projects in this workspace.</span>
       {/if}
     </div>
   </section>

@@ -21,7 +21,7 @@ async fn owner_with_workspace(pool: &PgPool) -> (UserId, WorkspaceId) {
         .execute(pool)
         .await
         .expect("a user");
-    sqlx::query("insert into workspaces (id, name, slug, created_by) values ($1, 'Acme', $2, $3)")
+    sqlx::query("insert into workspaces (id, name, slug, created_by, owner_role) values ($1, 'Acme', $2, $3, 'developer'::membership_role)")
         .bind(workspace.0)
         .bind(format!("acme-{}", Uuid::new_v4().simple()))
         .bind(user.0)

@@ -5,7 +5,9 @@ export type Route =
   | { name: 'accept'; token: string | null }
   | { name: 'account' }
   | { name: 'projects'; workspaceId: string }
-  | { name: 'project'; projectId: string };
+  | { name: 'project'; projectId: string }
+  | { name: 'assets'; workspaceId: string }
+  | { name: 'asset'; assetId: string };
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
@@ -22,8 +24,12 @@ export function resolve(pathname: string, search: string): Route {
     default: {
       const projects = pathname.match(new RegExp(`^/workspaces/(${UUID})/projects$`));
       if (projects) return { name: 'projects', workspaceId: projects[1] };
+      const assets = pathname.match(new RegExp(`^/workspaces/(${UUID})/assets$`));
+      if (assets) return { name: 'assets', workspaceId: assets[1] };
       const project = pathname.match(new RegExp(`^/projects/(${UUID})$`));
       if (project) return { name: 'project', projectId: project[1] };
+      const asset = pathname.match(new RegExp(`^/assets/(${UUID})$`));
+      if (asset) return { name: 'asset', assetId: asset[1] };
       return { name: 'home' };
     }
   }

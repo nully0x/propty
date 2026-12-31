@@ -112,13 +112,14 @@ the ports, and commits. It never sees a row, a request, or a response.
   depends on another domain crate. When two modules must cooperate, the
   consumer defines a narrow port and `server` fills it from the other
   module's inbound port. `projects` and `ledger` ask `WorkspaceAccessPort`
-  for workspace access and the roles covering one project, and
+  for workspace access and the roles covering one project or asset, and
   `SessionResolver` for the user behind a token. `server/src/access.rs`
   implements these over `IdentityUseCases`, filtering memberships by scope
   and exposing the workspace owner's `owner_role` on their projects.
-  Identity asks `ScopeDirectoryPort` whether a project scope exists;
-  `server` fills it from the project directory (asset scopes arrive in
-  Slice 05). A test in `crates/projects` or `crates/ledger` fails when the
+  Identity asks `ScopeDirectoryPort` whether a project or asset scope
+  exists; `server` fills it from the project and asset directories.
+  Assets asks `ProjectHandoverPort` for completed-project metadata and
+  client members, and `MembershipGrantPort` to grant asset client scope. A test in `crates/projects` or `crates/ledger` fails when the
   crate names identity anywhere.
 - Each slice adds its own migration file (`0001_identity_init.sql`,
   `0002_projects_init.sql`, …). Migrations are embedded at compile time and

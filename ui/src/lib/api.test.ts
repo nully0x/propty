@@ -799,3 +799,197 @@ describe('ledger budget and audit pack api', () => {
     expect(error.code).toBe('conflict');
   });
 });
+
+const assetWire = {
+  id: 'a1',
+  workspace_id: 'w1',
+  source_type: 'project_handover',
+  source_project_id: 'p1',
+  name: 'Lekki Villa',
+  asset_type: 'residential',
+  location: 'Plot 7, Lekki',
+  size: 240.5,
+  bedrooms: 4,
+  bathrooms: 3,
+  status: 'active',
+  import_batch_id: null,
+  created_by_user_id: 'u1',
+  handed_over_at: '2026-03-01T10:00:00Z',
+  created_at: '2026-03-01T10:00:00Z',
+  updated_at: '2026-03-01T10:00:00Z',
+};
+
+const documentWire = {
+  id: 'd1',
+  asset_id: 'a1',
+  title: 'Manual',
+  category: 'manual',
+  expires_at: '2026-04-01',
+  expiry_warning: true,
+  visible_to_tenant: true,
+  file_name: 'manual.pdf',
+  content_type: 'application/pdf',
+  file_size_bytes: 12,
+  download_url: '/api/v1/assets/documents/d1/download',
+  uploaded_by_user_id: 'u1',
+  created_at: '2026-03-01T10:00:00Z',
+  updated_at: '2026-03-01T10:00:00Z',
+};
+
+describe('assets api', () => {
+  it('lists, reads, creates, updates, and hands over assets with wire names', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, assetWire, capture);
+    expect((await api.assets.getAsset('a1')).assetType).toBe('residential');
+    expect(capture.calls[0].url).toBe('/api/v1/assets/a1');
+    expect(capture.calls[0].init.method).toBe('GET');
+
+    capture.calls = [];
+    transport(200, [assetWire], capture);
+    const list = await api.assets.listAssets('w1');
+    expect(capture.calls[0].url).toBe('/api/v1/assets/workspaces/w1');
+    expect(list[0].sourceProjectId).toBe('p1');
+    expect(list[0].size).toBe(240.5);
+    expect(list[0].bedrooms).toBe(4);
+
+    capture.calls = [];
+    transport(201, assetWire, capture);
+    await api.assets.createExternalAsset('w1', {
+      name: 'Palm Court',
+      assetType: 'commercial',
+      location: 'VI',
+      size: 120.5,
+      bedrooms: 3,
+      bathrooms: 2,
+    });
+    expect(capture.calls[0].url).toBe('/api/v1/assets/workspaces/w1/external');
+    expect(capture.calls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({
+      name: 'Palm Court',
+      asset_type: 'commercial',
+      location: 'VI',
+      size: 120.5,
+      bedrooms: 3,
+      bathrooms: 2,
+    });
+
+    capture.calls = [];
+    transport(201, assetWire, capture);
+    await api.assets.handoverProject('p1');
+    expect(capture.calls[0].url).toBe('/api/v1/assets/handover/p1');
+    expect(capture.calls[0].init.method).toBe('POST');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({});
+
+    capture.calls = [];
+    transport(200, { asset_id: 'a1' }, capture);
+    expect(await api.assets.projectAssetId('p1')).toBe('a1');
+    expect(capture.calls[0].url).toBe('/api/v1/assets/projects/p1/asset');
+    transport(200, { asset_id: null }, capture);
+    expect(await api.assets.projectAssetId('p1')).toBeNull();
+
+    capture.calls = [];
+    transport(200, assetWire, capture);
+    await api.assets.updateAsset('a1', { name: 'Renamed', status: 'maintenance', location: null });
+    expect(capture.calls[0].url).toBe('/api/v1/assets/a1');
+    expect(capture.calls[0].init.method).toBe('PATCH');
+    expect(JSON.parse(String(capture.calls[0].init.body))).toEqual({
+      name: 'Renamed',
+      status: 'maintenance',
+      location: null,
+    });
+  });
+
+  it('lists, uploads, and deletes vault documents', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, [documentWire], capture);
+    const docs = await api.assets.listDocuments('a1', 'manual');
+    expect(capture.calls[0].url).toBe('/api/v1/assets/a1/documents?category=manual');
+    expect(docs[0].expiryWarning).toBe(true);
+    expect(docs[0].visibleToTenant).toBe(true);
+    expect(docs[0].downloadUrl).toBe('/api/v1/assets/documents/d1/download');
+
+    capture.calls = [];
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify(documentWire), { status: 201 });
+    });
+    await api.assets.uploadDocument(
+      'a1',
+      { title: 'Manual', category: 'manual', expiresAt: '2026-04-01', visibleToTenant: true },
+      new File(['%PDF-1.7'], 'manual.pdf', { type: 'application/pdf' }),
+    );
+    expect(capture.calls[0].url).toBe('/api/v1/assets/a1/documents');
+    expect(capture.calls[0].init.method).toBe('POST');
+    const form = capture.calls[0].init.body as FormData;
+    const meta = JSON.parse(await (form.get('document') as Blob).text());
+    expect(meta).toEqual({
+      title: 'Manual',
+      category: 'manual',
+      expires_at: '2026-04-01',
+      visible_to_tenant: true,
+    });
+    expect((form.get('file') as File).name).toBe('manual.pdf');
+
+    capture.calls = [];
+    transport(204, null, capture);
+    await api.assets.deleteDocument('d1');
+    expect(capture.calls[0].url).toBe('/api/v1/assets/documents/d1');
+    expect(capture.calls[0].init.method).toBe('DELETE');
+  });
+});
+
+const importWire = {
+  id: 'b1',
+  batch_id: 'b1',
+  workspace_id: 'w1',
+  uploaded_by_user_id: 'u1',
+  format: 'csv',
+  original_file_name: 'assets.csv',
+  file_size_bytes: 42,
+  total_rows: 2,
+  valid_count: 1,
+  failed_count: 1,
+  status: 'previewed',
+  created_at: '2026-03-01T10:00:00Z',
+  committed_at: null,
+  download_url: '/api/v1/assets/imports/b1/download',
+  errors: [{ row: 3, message: 'name must be 1 to 120 characters' }],
+};
+
+describe('assets import api', () => {
+  it('uploads a CSV for dry-run preview as multipart file', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    useTransport(async (input, init) => {
+      capture.calls.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify(importWire), { status: 201 });
+    });
+    const report = await api.assets.importAssets(
+      'w1',
+      new File(['name,asset_type\n'], 'assets.csv', { type: 'text/csv' }),
+    );
+    expect(capture.calls[0].url).toBe('/api/v1/assets/workspaces/w1/import');
+    expect(capture.calls[0].init.method).toBe('POST');
+    const form = capture.calls[0].init.body as FormData;
+    expect((form.get('file') as File).name).toBe('assets.csv');
+    expect(report.batchId).toBe('b1');
+    expect(report.totalRows).toBe(2);
+    expect(report.errors[0]).toEqual({ row: 3, message: 'name must be 1 to 120 characters' });
+  });
+
+  it('commits with skip_invalid and lists import history', async () => {
+    const capture = { calls: [] as { url: string; init: RequestInit }[] };
+    transport(200, { ...importWire, status: 'committed', committed_at: '2026-03-02T10:00:00Z' }, capture);
+    const committed = await api.assets.commitImport('w1', 'b1', true);
+    expect(capture.calls[0].url).toBe('/api/v1/assets/workspaces/w1/import/b1/commit?skip_invalid=true');
+    expect(capture.calls[0].init.method).toBe('POST');
+    expect(committed.status).toBe('committed');
+    expect(committed.committedAt).toBe('2026-03-02T10:00:00Z');
+
+    capture.calls = [];
+    transport(200, [importWire], capture);
+    const history = await api.assets.listImports('w1');
+    expect(capture.calls[0].url).toBe('/api/v1/assets/workspaces/w1/imports');
+    expect(capture.calls[0].init.method).toBe('GET');
+    expect(history[0].downloadUrl).toBe('/api/v1/assets/imports/b1/download');
+  });
+});

@@ -1045,3 +1045,55 @@ form {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ---------- assets ---------- */
+
+.badge-active {
+  color: var(--patina-deep);
+  background: var(--patina-wash);
+  border-color: color-mix(in srgb, var(--patina) 45%, transparent);
+}
+
+.badge-vacant {
+  color: var(--brass);
+  background: var(--brass-wash);
+  border-color: color-mix(in srgb, var(--brass) 45%, transparent);
+}
+
+.badge-occupied {
+  color: var(--patina-deep);
+  background: var(--patina-wash);
+  border-color: color-mix(in srgb, var(--patina) 45%, transparent);
+}
+
+.badge-maintenance {
+  color: var(--brick);
+  background: var(--brick-wash);
+  border-color: color-mix(in srgb, var(--brick) 45%, transparent);
+}
+
+.badge-archived {
+  color: var(--faint);
+}
+
+.badge-source {
+  color: var(--slate);
+  background: var(--sheet-dim);
+}
+
+.vault-list {
+  display: grid;
+  gap: var(--s-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vault-item {
+  display: grid;
+  gap: var(--s-2);
+  padding: var(--s-3);
+  background: var(--sheet-dim);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}

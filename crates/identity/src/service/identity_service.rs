@@ -404,6 +404,54 @@ impl IdentityUseCases for IdentityService {
         tx.commit().await?;
         Ok(signed)
     }
+
+    async fn grant_scope_membership(
+        &self,
+        workspace: WorkspaceId,
+        user: UserId,
+        role: Role,
+        scope: Scope,
+    ) -> Result<(), AppError> {
+        if role == Role::WorkspaceAdmin {
+            return Err(AppError::Forbidden);
+        }
+        check_scope(role, scope)?;
+        let mut tx = self.transactor.begin().await?;
+        if tx.find_workspace(workspace).await?.is_none() {
+            return Err(AppError::NotFound("workspace".into()));
+        }
+        if tx.find_user(user).await?.is_none() {
+            return Err(AppError::NotFound("user".into()));
+        }
+        if tx.has_membership(workspace, user, role, scope).await? {
+            tx.commit().await?;
+            return Ok(());
+        }
+        tx.add_membership(&Membership {
+            id: MembershipId(Uuid::new_v4()),
+            workspace_id: workspace,
+            user_id: user,
+            role,
+            scope,
+            invited_by: None,
+            created_at: Utc::now(),
+        })
+        .await?;
+        tx.commit().await
+    }
+
+    async fn list_scope_members(
+        &self,
+        workspace: WorkspaceId,
+        role: Role,
+        scope: Scope,
+    ) -> Result<Vec<UserId>, AppError> {
+        check_scope(role, scope)?;
+        let mut tx = self.transactor.begin().await?;
+        let users = tx.scope_members(workspace, role, scope).await?;
+        tx.commit().await?;
+        Ok(users)
+    }
 }
 
 #[cfg(test)]

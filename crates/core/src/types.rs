@@ -408,6 +408,240 @@ impl Money {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetType {
+    Residential,
+    Commercial,
+    MixedUse,
+    Land,
+    Unit,
+}
+
+impl AssetType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssetType::Residential => "residential",
+            AssetType::Commercial => "commercial",
+            AssetType::MixedUse => "mixed_use",
+            AssetType::Land => "land",
+            AssetType::Unit => "unit",
+        }
+    }
+
+    pub const ALL: [AssetType; 5] = [
+        AssetType::Residential,
+        AssetType::Commercial,
+        AssetType::MixedUse,
+        AssetType::Land,
+        AssetType::Unit,
+    ];
+}
+
+impl FromStr for AssetType {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetStatus {
+    Active,
+    Vacant,
+    Occupied,
+    Maintenance,
+    Archived,
+}
+
+impl AssetStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssetStatus::Active => "active",
+            AssetStatus::Vacant => "vacant",
+            AssetStatus::Occupied => "occupied",
+            AssetStatus::Maintenance => "maintenance",
+            AssetStatus::Archived => "archived",
+        }
+    }
+
+    pub const ALL: [AssetStatus; 5] = [
+        AssetStatus::Active,
+        AssetStatus::Vacant,
+        AssetStatus::Occupied,
+        AssetStatus::Maintenance,
+        AssetStatus::Archived,
+    ];
+}
+
+impl FromStr for AssetStatus {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetSourceType {
+    ProjectHandover,
+    ExternalDirect,
+}
+
+impl AssetSourceType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssetSourceType::ProjectHandover => "project_handover",
+            AssetSourceType::ExternalDirect => "external_direct",
+        }
+    }
+
+    pub const ALL: [AssetSourceType; 2] = [
+        AssetSourceType::ProjectHandover,
+        AssetSourceType::ExternalDirect,
+    ];
+}
+
+impl FromStr for AssetSourceType {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentCategory {
+    Blueprint,
+    Warranty,
+    Manual,
+    TitleDeed,
+    ComplianceCert,
+    HandoverReport,
+    Other,
+}
+
+impl DocumentCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DocumentCategory::Blueprint => "blueprint",
+            DocumentCategory::Warranty => "warranty",
+            DocumentCategory::Manual => "manual",
+            DocumentCategory::TitleDeed => "title_deed",
+            DocumentCategory::ComplianceCert => "compliance_cert",
+            DocumentCategory::HandoverReport => "handover_report",
+            DocumentCategory::Other => "other",
+        }
+    }
+
+    pub const ALL: [DocumentCategory; 7] = [
+        DocumentCategory::Blueprint,
+        DocumentCategory::Warranty,
+        DocumentCategory::Manual,
+        DocumentCategory::TitleDeed,
+        DocumentCategory::ComplianceCert,
+        DocumentCategory::HandoverReport,
+        DocumentCategory::Other,
+    ];
+
+    pub fn is_operational(self) -> bool {
+        matches!(
+            self,
+            DocumentCategory::Manual
+                | DocumentCategory::Warranty
+                | DocumentCategory::ComplianceCert
+        )
+    }
+}
+
+impl FromStr for DocumentCategory {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|category| category.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportFormat {
+    Csv,
+    Json,
+}
+
+impl ImportFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportFormat::Csv => "csv",
+            ImportFormat::Json => "json",
+        }
+    }
+
+    pub const ALL: [ImportFormat; 2] = [ImportFormat::Csv, ImportFormat::Json];
+}
+
+impl FromStr for ImportFormat {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|format| format.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportBatchStatus {
+    Previewed,
+    Committed,
+    Failed,
+}
+
+impl ImportBatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportBatchStatus::Previewed => "previewed",
+            ImportBatchStatus::Committed => "committed",
+            ImportBatchStatus::Failed => "failed",
+        }
+    }
+
+    pub const ALL: [ImportBatchStatus; 3] = [
+        ImportBatchStatus::Previewed,
+        ImportBatchStatus::Committed,
+        ImportBatchStatus::Failed,
+    ];
+}
+
+impl FromStr for ImportBatchStatus {
+    type Err = UnknownValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| UnknownValue(value.to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

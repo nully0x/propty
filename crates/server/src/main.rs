@@ -10,6 +10,10 @@ use anyhow::Context;
 use axum::routing::get;
 use axum::{Json, Router};
 use clap::Parser;
+use propty_assets::AssetsService;
+use propty_assets::adapters::http::router as assets_router;
+use propty_assets::adapters::postgres::Postgres as AssetStore;
+use propty_assets::ports::inbound::AssetDirectory;
 use propty_identity::IdentityService;
 use propty_identity::adapters::crypto::{ArgonHasher, RandomTokens};
 use propty_identity::adapters::http::{CookieOptions, router as identity_router};
@@ -30,7 +34,9 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 
-use crate::access::{IdentityAccess, ProjectDirectoryBridge, ProjectScopeDirectory};
+use crate::access::{
+    IdentityAccess, ProjectDirectoryBridge, ProjectHandoverBridge, ProjectScopeDirectory,
+};
 use crate::config::{Config, StorageSettings, load_env_file};
 use crate::state::AppState;
 
@@ -116,17 +122,31 @@ async fn main() -> anyhow::Result<()> {
     scope_directory.set(project_directory.clone());
     let projects: Arc<dyn propty_projects::ProjectsUseCases> = projects_service;
     let ledger = Arc::new(LedgerService::new(
-        Arc::new(LedgerStore::new(db)),
+        Arc::new(LedgerStore::new(db.clone())),
         Arc::new(IdentityAccess(identity.clone())),
-        Arc::new(ProjectDirectoryBridge(project_directory)),
-        storage,
+        Arc::new(ProjectDirectoryBridge(project_directory.clone())),
+        storage.clone(),
         Arc::new(LogNotifications),
     ));
+    let assets_service = Arc::new(AssetsService::new(
+        Arc::new(AssetStore::new(db)),
+        Arc::new(IdentityAccess(identity.clone())),
+        Arc::new(ProjectHandoverBridge {
+            directory: project_directory,
+            identity: identity.clone(),
+        }),
+        Arc::new(IdentityAccess(identity.clone())),
+        storage,
+    ));
+    let asset_directory: Arc<dyn AssetDirectory> = assets_service.clone();
+    scope_directory.set_assets(asset_directory);
+    let assets: Arc<dyn propty_assets::AssetsUseCases> = assets_service;
     let app = router(
         AppState {
             identity,
             projects,
             ledger,
+            assets,
         },
         CookieOptions {
             secure: config.cookie_secure,
@@ -152,6 +172,8 @@ fn router(state: AppState, cookies: CookieOptions) -> Router {
         Arc::new(IdentityAccess(state.identity.clone()));
     let ledger_sessions: Arc<dyn propty_ledger::ports::outbound::SessionResolver> =
         Arc::new(IdentityAccess(state.identity.clone()));
+    let asset_sessions: Arc<dyn propty_assets::ports::outbound::SessionResolver> =
+        Arc::new(IdentityAccess(state.identity.clone()));
     Router::new()
         .route("/api/v1/health", get(health))
         .nest(
@@ -165,6 +187,10 @@ fn router(state: AppState, cookies: CookieOptions) -> Router {
         .nest(
             "/api/v1/ledger",
             ledger_router(state.ledger.clone(), ledger_sessions),
+        )
+        .nest(
+            "/api/v1/assets",
+            assets_router(state.assets.clone(), asset_sessions),
         )
         .fallback(static_assets::serve)
 }
@@ -215,14 +241,28 @@ mod tests {
         let ledger: Arc<dyn propty_ledger::LedgerUseCases> = Arc::new(LedgerService::new(
             Arc::new(propty_ledger::in_memory::InMemory::default()),
             Arc::new(IdentityAccess(identity.clone())),
-            Arc::new(ProjectDirectoryBridge(directory)),
-            Arc::new(LocalDisk::new(folder)),
+            Arc::new(ProjectDirectoryBridge(directory.clone())),
+            Arc::new(LocalDisk::new(folder.clone())),
             Arc::new(LogNotifications),
         ));
+        let assets_service = Arc::new(AssetsService::new(
+            Arc::new(propty_assets::in_memory::InMemory::default()),
+            Arc::new(IdentityAccess(identity.clone())),
+            Arc::new(ProjectHandoverBridge {
+                directory,
+                identity: identity.clone(),
+            }),
+            Arc::new(IdentityAccess(identity.clone())),
+            Arc::new(LocalDisk::new(folder)),
+        ));
+        let asset_directory: Arc<dyn AssetDirectory> = assets_service.clone();
+        scope_directory.set_assets(asset_directory);
+        let assets: Arc<dyn propty_assets::AssetsUseCases> = assets_service;
         AppState {
             identity,
             projects,
             ledger,
+            assets,
         }
     }
 
